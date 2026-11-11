@@ -184,7 +184,7 @@ Shiny Blender results: 30k steps, all 200 test views, 800×800, SSAA1, PSNR / SS
 | **mean PSNR** | **35.78** | **35.73** | **35.36** | **32.21** | **31.36** |
 | FPS range | 27–96 | 24–89 | 10–51 | 86–291 | 345–423 |
 
-At SSAA2 the mean PSNR / SSIM / LPIPS are 38.04 / 0.9830 / 0.0238 (`kan`), 37.92 / 0.9826 / 0.0241 (4-level mip), 37.91 / 0.9824 / 0.0252 (`sbeta`), 33.70 / 0.9728 / 0.0374 (`splitsum`) and 31.70 / 0.9394 / 0.1024 (nvdiffrec).
+At SSAA2 the mean PSNR / SSIM / LPIPS are 38.04 / 0.9830 / 0.0238 (`kan`), 37.92 / 0.9826 / 0.0241 (4-level mip), 37.91 / 0.9823 / 0.0252 (`sbeta`), 33.70 / 0.9728 / 0.0374 (`splitsum`) and 31.70 / 0.9394 / 0.1024 (nvdiffrec).
 
 ### Hybrid glass (`alpha.refract=true`)
 

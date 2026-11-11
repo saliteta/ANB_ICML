@@ -138,6 +138,94 @@ python -m kanshader.bench_fps <model_dir> <scene_dir> [--config cfg.yaml] [--fra
 
 This times only the render call over the test poses, using CUDA events after a warm-up. No ground truth is loaded and no metrics are computed.
 
+## `blender` branch: what it adds
+
+This branch adds a real-time path into Blender, a hybrid glass model, and three alternative specular models for comparison, on top of the method above.
+
+### Extra dependencies
+
+```bash
+pip install warp-lang        # BVH ray casting: real-time face lookup and glass refraction
+```
+
+`env.spec_mode=splitsum` also needs a checkout of [nvdiffrec](https://github.com/NVlabs/nvdiffrec). Its `render/renderutils` CUDA extension is JIT-built on first use. Point `NVDIFFREC_DIR` at the checkout (default `/home/saliteta/workspace/nvdiffrec`). If linking fails with `cannot find -lnvrtc`, create the unversioned link:
+
+```bash
+mkdir -p render_assets/cuda_link
+ln -s $CONDA_PREFIX/lib/libnvrtc.so.13 render_assets/cuda_link/libnvrtc.so
+```
+
+### Specular models (`env.spec_mode`)
+
+| `env.spec_mode` | What predicts the specular | Env map |
+|---|---|---|
+| `kan` (default) | KAN + IDE + `env_mlp` decode a 16-channel latent env lookup. `env.mip_levels=4` adds a 2×-downsampled latent pyramid whose level weights come from the KAN | learned latent, per-part maps |
+| `sbeta` | The KAN predicts a Spherical Beta lobe `K(θ) = max(0, cos θ)^β` around the reflection direction. The latent env is convolved with it by a 9×9 tap grid (`env.sbeta_taps`), then decoded as in `kan` | learned latent, per-part maps |
+| `splitsum` | No KAN. nvdiffrec's split-sum model: GGX-prefiltered cubemap mips indexed by roughness, plus the BRDF FG lookup table and an irradiance map. Each disk carries albedo, occlusion, roughness and metallic | learned RGB cubemap, 512² per face (`env.ss_res`), per part |
+| `mip_sum` | The KAN predicts only softmax weights over 6 mip levels of a **given** HDR env map (`env.init_map`), optionally plus a residual light branch (`env.residual_start`) | known, fixed |
+
+Only `splitsum` is split-sum proper (prefiltered lookup **and** BRDF term). The 4-level mip and `sbeta` variants are prefiltered-lookup variants related to split-sum.
+
+```bash
+bash experiments/mip_run.sh car sbeta_car 30000 env.spec_mode=sbeta          # train + SSAA1 eval
+bash experiments/mip_run.sh car splitsum_car 30000 env.spec_mode=splitsum
+```
+
+Shiny Blender results: 30k steps, all 200 test views, 800×800, SSAA1, PSNR / SSIM / LPIPS, FPS on an RTX 4090.
+
+| Scene | `kan` | `kan` + 4-level mip | `sbeta` 9×9 | `splitsum` | nvdiffrec |
+|---|---|---|---|---|---|
+| ball | 40.30 / 0.9932 / 0.0328 | 40.42 / 0.9934 / 0.0316 | 39.29 / 0.9932 / 0.0401 | 37.99 / 0.9949 / 0.0272 | 35.77 / 0.9701 / 0.1039 |
+| car | 32.74 / 0.9722 / 0.0258 | 32.57 / 0.9711 / 0.0259 | 32.62 / 0.9716 / 0.0255 | 29.23 / 0.9612 / 0.0450 | 29.01 / 0.9425 / 0.0644 |
+| coffee | 34.35 / 0.9746 / 0.0614 | 34.45 / 0.9748 / 0.0598 | 33.63 / 0.9726 / 0.0663 | 32.77 / 0.9694 / 0.0712 | 31.97 / 0.9621 / 0.0705 |
+| helmet | 35.91 / 0.9881 / 0.0340 | 35.65 / 0.9873 / 0.0354 | 35.43 / 0.9876 / 0.0386 | 31.09 / 0.9791 / 0.0557 | 28.19 / 0.9359 / 0.1314 |
+| teapot | 43.05 / 0.9967 / 0.0142 | 43.14 / 0.9967 / 0.0140 | 43.14 / 0.9968 / 0.0143 | 39.66 / 0.9921 / 0.0283 | 40.41 / 0.9948 / 0.0179 |
+| toaster | 28.30 / 0.9568 / 0.0663 | 28.17 / 0.9565 / 0.0665 | 28.07 / 0.9559 / 0.0670 | 22.54 / 0.9189 / 0.1219 | 22.78 / 0.8894 / 0.1958 |
+| **mean PSNR** | **35.78** | **35.73** | **35.36** | **32.21** | **31.36** |
+| FPS range | 27–96 | 24–89 | 13–51 | 86–291 | 345–423 |
+
+At SSAA2 the means are 38.04 (`kan`), 37.92 (4-level mip) and 31.70 (nvdiffrec).
+
+### Hybrid glass (`alpha.refract=true`)
+
+The model shades the reflection on glass faces. Transmission is traced: Snell refraction through the BVH (Warp), up to `alpha.max_bounces` with Schlick Fresnel. Opaque hits are shaded by the model along the bent ray, and escaping rays read a learned background map. Glass faces come from per-face material opacity (`alpha.face_opacity`, a `.npy` written by `experiments/realtime/blender/export_target.py`), and `alpha.ior` sets the index of refraction.
+
+### Real-time rendering in Blender
+
+Several trained objects (each its own run, already in the shared scene's world frame) are rendered by a server in WSL. A Blender add-on composites them into the 3D viewport with depth, so they occlude and are occluded by Blender's own geometry.
+
+**1. Start the server (WSL):**
+
+```bash
+bash experiments/realtime/start_server.sh                      # loads every output/multi_<target>
+# or explicitly:
+python experiments/realtime/anb_server.py output/multi_ToyCar output/multi_DamagedHelmet --port 5577
+```
+
+The server rasterizes each object's original (untessellated) mesh. Each covered pixel casts its view ray into the tessellated BVH to recover the training face, then the baked shader runs. The default fast path (`fast_render.py`) pads fragment counts to fixed bucket sizes, replays the shading as CUDA graphs and runs refraction without host syncs. It gives identical images to the old path at about 2× the speed (6 objects, 1039×386: 12.7 → 27.9 FPS; 1080p: 10.3 → 16.9 FPS). `--slow` selects the old path. Set `KANSHADER_MESH_CACHE` / `KANSHADER_FIELD_CACHE` (as `start_server.sh` does) so tessellation and the kNN tables are built only once. Benchmark it with `python experiments/realtime/bench_server.py [--fast]`.
+
+**2. Install the add-on (Blender 4.2+):** Edit → Preferences → Add-ons → Install from Disk → `experiments/realtime/blender/anb_viewport.py`, then enable **ANB Viewport**.
+
+**3. Use it:** 3D Viewport → Sidebar (N) → **ANB** → **Start**. Panel settings:
+
+| Setting | Meaning |
+|---|---|
+| Host / Port | Server address (default `localhost:5577`) |
+| Resolution / While moving / Settle | Render scale when still / while the camera moves / delay before full resolution |
+| Reprojection | Warps the last frame by depth while a new one is in flight, so objects stay attached to the scene while orbiting |
+| Depth | `Auto` uses reversed-Z in Material Preview / Rendered (EEVEE) and normal depth in Solid |
+| Colour | `AgX` undoes Blender's AgX view transform (the baked objects already output display colours), `sRGB`, or `Raw` |
+| Hide Target_* originals | Hides the source meshes while the overlay runs |
+
+`export_target.py` (run with `blender -b … --python`) exports one target as a world-space PLY plus face opacity for training. `test_client.py` / `test_draw.py` are a headless protocol test and an offscreen shader test.
+
+### Other additions
+
+- `field.kind=uvtex`: UV-texture field in place of disks (`experiments/make_uv_atlas.py` builds the atlas).
+- Adaptive disk weight, prune and densify (`adapt.*`), and disk compaction (`geometry/simplify.py`).
+- Known env maps (`env.init_map`), learned / sRGB / LUT (AgX) tone curves (`env.tone`), and a relightable mode (`env.relight`).
+- Experiment queues and analysis scripts in `experiments/` (env-map rotation and swap videos, light decomposition, masked metrics).
+
 ## GPU memory (WSL)
 
 Each view produces a different number of fragments, which fragments PyTorch's default allocator: reserved memory grows past VRAM even though a frame needs only ~3–5 GB. On WSL the driver then silently spills to system RAM instead of raising OOM, and everything slows to a crawl. Run with:

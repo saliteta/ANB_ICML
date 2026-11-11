@@ -6,8 +6,12 @@ baked objects occlude each other correctly. Works in any viewport shading mode (
 Material Preview, Rendered/EEVEE).
 
 Install: Edit > Preferences > Add-ons > Install from Disk... > this file, enable "ANB Viewport".
-Use:     3D Viewport > Sidebar (N) > ANB > Start. The original Target_* objects are hidden in the
-         viewport while running (restored on Stop) so they do not draw twice.
+Use:     3D Viewport > Sidebar (N) > ANB > Start. While running, the original Target_* objects
+         become camera-invisible SHADOW PROXIES (Originals = Shadow proxy): the overlay replaces
+         them for the camera, but they still cast shadows, bounce light and show in reflections
+         in EEVEE / Cycles (hidden in Solid mode). "Bake ANB colours" stores the model's learned
+         diffuse colour on their vertices, and the proxies then wear that colour, so indirect
+         light matches the overlay. Everything is restored on Stop.
 
 Protocol (see anb_server.py): send length-prefixed JSON {w,h,view,proj}; receive length-prefixed
 JSON {w,h,ms} + w*h*4 uint8 premultiplied RGBA + w*h float32 window depth, rows bottom-up.
@@ -15,7 +19,7 @@ JSON {w,h,ms} + w*h*4 uint8 premultiplied RGBA + w*h float32 window depth, rows 
 bl_info = {
     "name": "ANB Viewport",
     "author": "kanshader",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > ANB",
     "description": "Composite ANB-shader baked objects (from a render server) into the viewport",
@@ -80,9 +84,36 @@ def _recv_exact(s, n):
     return bytes(buf)
 
 
+def _bake_over(sock, target, arr):
+    """arr [N,6] float32 (world xyz, world normal) -> (rgb [N,3] display 0..1, n_ok, found)."""
+    arr = np.ascontiguousarray(arr, np.float32)
+    head = json.dumps({"type": "bake", "target": target, "n": len(arr)}).encode()
+    sock.sendall(struct.pack("<I", len(head)) + head + arr.tobytes())
+    n = struct.unpack("<I", _recv_exact(sock, 4))[0]
+    rep = json.loads(_recv_exact(sock, n))
+    rgb = np.frombuffer(_recv_exact(sock, rep["n"] * 12), np.float32).reshape(-1, 3)
+    return rgb, rep["ok"], rep.get("found", True)
+
+
 def _client_loop(host, port):
     sock = None
     while not _state["stop"]:
+        jobs = _state.setdefault("bake_jobs", [])
+        if jobs:                                     # proxy-colour bakes share this connection
+            job = jobs.pop(0)
+            try:
+                if sock is None:
+                    sock = socket.create_connection((host, port), timeout=5)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.settimeout(60)
+                job["result"] = _bake_over(sock, job["target"], job["arr"])
+            except Exception as e:
+                job["error"] = str(e)
+                if sock is not None:
+                    sock.close()
+                sock = None
+            job["done"].set()
+            continue
         if not _state["req_event"].wait(0.1):
             continue
         _state["req_event"].clear()
@@ -125,6 +156,7 @@ def _redraw_timer():
     """Main-thread poll: when a new frame arrived, redraw the 3D viewports."""
     if _state["stop"]:
         return None
+    _update_proxy_solid()
     settle = bpy.context.scene.anb_viewport.settle if bpy.context.scene else 0.3
     rest = _state.get("low_res") and time.time() - _state.get("moved_at", 0.0) >= settle
     if _state["new"] or rest:                         # rest: redraw once to fetch the full frame
@@ -336,22 +368,171 @@ def _draw_impl():
     gpu.state.depth_test_set("NONE")
 
 
-# ----------------------------------------------------------------------------- operators / UI
-def _set_targets_hidden(scene, hide):
-    if hide:
-        _state["hidden"] = []
-        for c in scene.collection.children_recursive:
-            if c.name.startswith("Target_"):
-                for o in c.all_objects:
-                    if o.type == "MESH" and not o.hide_get():
-                        o.hide_set(True)
-                        _state["hidden"].append(o.name)
+# ----------------------------------------------------------------------------- originals / proxies
+# The overlay is a 2D image, so it cannot cast shadows or appear in reflections. The original
+# Target_* meshes therefore stay in the scene as PROXIES: invisible to the camera (the overlay
+# replaces them there) but still visible to shadow / diffuse / glossy / transmission rays, so
+# EEVEE and Cycles draw their shadows and bounce light. Optionally they wear a material coloured
+# with the ANB model's own learned diffuse colour (Bake ANB colours), so that indirect light and
+# reflections of them match the overlay. Everything is restored on Stop.
+BAKE_ATTR = "ANB_diffuse"
+PROXY_MAT = "ANB_proxy"
+
+
+def _target_meshes(scene):
+    for c in scene.collection.children_recursive:
+        if c.name.startswith("Target_"):
+            for o in c.all_objects:
+                if o.type == "MESH":
+                    yield c.name[len("Target_"):], o
+
+
+def _proxy_material():
+    m = bpy.data.materials.get(PROXY_MAT)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(PROXY_MAT)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    attr = nt.nodes.new("ShaderNodeVertexColor")             # "Color Attribute" node
+    attr.layer_name = BAKE_ATTR
+    bsdf.inputs["Roughness"].default_value = 0.5
+    nt.links.new(attr.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    attr.location, bsdf.location, out.location = (-400, 0), (-150, 0), (200, 0)
+    return m
+
+
+def _set_originals(scene, mode, use_baked, on):
+    """mode HIDE: hide the originals (old behaviour, no shadows) | PROXY: camera-invisible
+    shadow/light proxies | SHOW: leave them alone. on=False restores everything."""
+    if on:
+        _state["saved"] = []
+        proxy_mat = _proxy_material() if (mode == "PROXY" and use_baked) else None
+        for _, o in _target_meshes(scene):
+            if o.hide_get() and mode != "SHOW":
+                continue                                     # already hidden by the user
+            rec = {"name": o.name, "hide": o.hide_get(), "cam": o.visible_camera, "mats": None}
+            if mode == "HIDE":
+                o.hide_set(True)
+            elif mode == "PROXY":
+                o.visible_camera = False
+                if proxy_mat is not None and BAKE_ATTR in o.data.color_attributes:
+                    rec["mats"] = [s.material for s in o.material_slots]
+                    if not o.material_slots:
+                        o.data.materials.append(proxy_mat)
+                    for s in o.material_slots:
+                        s.material = proxy_mat
+            _state["saved"].append(rec)
+        _state["proxy_solid_hidden"] = False
     else:
-        for n in _state["hidden"]:
-            o = bpy.data.objects.get(n)
+        for rec in _state.get("saved", []):
+            o = bpy.data.objects.get(rec["name"])
+            if o is None:
+                continue
+            o.hide_set(rec["hide"])
+            o.visible_camera = rec["cam"]
+            if rec["mats"] is not None:
+                if not rec["mats"]:
+                    o.data.materials.pop()
+                for s, m in zip(o.material_slots, rec["mats"]):
+                    s.material = m
+        _state["saved"] = []
+
+
+def _update_proxy_solid():
+    """Solid shading ignores ray visibility, so a PROXY would draw on top of the overlay there:
+    hide the proxies while every 3D viewport is in Solid mode, show them otherwise."""
+    if not _state.get("saved") or _state.get("orig_mode") != "PROXY":
+        return
+    shadings = [getattr(a.spaces.active.shading, "type", "SOLID")
+                for w in bpy.context.window_manager.windows for a in w.screen.areas
+                if a.type == "VIEW_3D"]
+    want = bool(shadings) and all(s in ("SOLID", "WIREFRAME") for s in shadings)
+    if want != _state.get("proxy_solid_hidden", False):
+        for rec in _state["saved"]:
+            o = bpy.data.objects.get(rec["name"])
             if o is not None:
-                o.hide_set(False)
-        _state["hidden"] = []
+                o.hide_set(want or rec["hide"])
+        _state["proxy_solid_hidden"] = want
+
+
+def _srgb_to_linear(c):
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+class ANB_OT_bake(bpy.types.Operator):
+    """Ask the render server for the ANB model's learned diffuse colour at every vertex of the
+    Target_* meshes and store it as the colour attribute ANB_diffuse (used by the proxy
+    material, so shadows' bounce light and reflections of the objects match the overlay)"""
+    bl_idname = "anb.bake"
+    bl_label = "Bake ANB colours"
+
+    def execute(self, context):
+        p = context.scene.anb_viewport
+        sock = None
+        n_obj = n_ok = n_all = 0
+        missing = set()
+        try:
+            for target, o in _target_meshes(context.scene):
+                me = o.data
+                nv = len(me.vertices)
+                if nv == 0:
+                    continue
+                co = np.empty(nv * 3, np.float32)
+                me.vertices.foreach_get("co", co)
+                nr = np.empty(nv * 3, np.float32)
+                me.vertices.foreach_get("normal", nr)
+                M = np.array(o.matrix_world, np.float64)
+                co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+                nr = nr.reshape(-1, 3) @ np.linalg.inv(M[:3, :3])        # normals: inverse-T
+                arr = np.concatenate([co, nr], 1).astype(np.float32)
+                if _state["handler"] is not None:                       # viewport running
+                    job = {"target": target, "arr": arr, "done": threading.Event()}
+                    _state.setdefault("bake_jobs", []).append(job)
+                    if not job["done"].wait(120):
+                        raise TimeoutError("bake timed out")
+                    if "error" in job:
+                        raise RuntimeError(job["error"])
+                    rgb, ok, found = job["result"]
+                else:
+                    if sock is None:
+                        sock = socket.create_connection((p.host, p.port), timeout=10)
+                        sock.settimeout(120)
+                    rgb, ok, found = _bake_over(sock, target, arr)
+                if not found:
+                    missing.add(target)
+                    continue
+                lin = np.clip(_srgb_to_linear(np.clip(rgb, 0, 1)), 0, 1)
+                attr = me.color_attributes.get(BAKE_ATTR)
+                if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT_COLOR":
+                    if attr is not None:
+                        me.color_attributes.remove(attr)
+                    attr = me.color_attributes.new(BAKE_ATTR, "FLOAT_COLOR", "POINT")
+                rgba = np.concatenate([lin, np.ones((nv, 1))], 1).astype(np.float32)
+                attr.data.foreach_set("color", rgba.ravel())
+                me.update()
+                n_obj += 1
+                n_ok += ok
+                n_all += nv
+        except Exception as e:
+            self.report({"ERROR"}, f"ANB bake failed: {e}")
+            return {"CANCELLED"}
+        finally:
+            if sock is not None:
+                sock.close()
+        msg = f"ANB colours baked on {n_obj} meshes ({n_ok:,}/{n_all:,} vertices on the surface)"
+        if missing:
+            msg += f"; server has no model for: {', '.join(sorted(missing))}"
+        self.report({"INFO"}, msg)
+        _state["bake_msg"] = msg
+        return {"FINISHED"}
+
+
+# ----------------------------------------------------------------------------- operators / UI
 
 
 class ANB_OT_start(bpy.types.Operator):
@@ -369,8 +550,9 @@ class ANB_OT_start(bpy.types.Operator):
         _state["thread"] = t
         _state["handler"] = bpy.types.SpaceView3D.draw_handler_add(_draw, (), "WINDOW", "POST_VIEW")
         bpy.app.timers.register(_redraw_timer, first_interval=0.05)
-        if p.hide_originals:
-            _set_targets_hidden(context.scene, True)
+        _state["orig_mode"] = p.originals
+        _set_originals(context.scene, p.originals, p.use_baked, True)
+        _update_proxy_solid()
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
                 area.tag_redraw()
@@ -386,7 +568,7 @@ class ANB_OT_stop(bpy.types.Operator):
         if _state["handler"] is not None:
             bpy.types.SpaceView3D.draw_handler_remove(_state["handler"], "WINDOW")
             _state["handler"] = None
-        _set_targets_hidden(context.scene, False)
+        _set_originals(context.scene, _state.get("orig_mode", "HIDE"), False, False)
         _state["tex"] = None
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
@@ -400,7 +582,19 @@ class ANB_Props(bpy.types.PropertyGroup):
     scale: bpy.props.FloatProperty(name="Resolution", default=0.5, min=0.1, max=1.0,
                                    description="Render the baked objects at this fraction of "
                                                "the viewport resolution (upsampled)")
-    hide_originals: bpy.props.BoolProperty(name="Hide Target_* originals", default=True)
+    originals: bpy.props.EnumProperty(
+        name="Originals",
+        description="What happens to the original Target_* meshes while the overlay runs",
+        items=[("PROXY", "Shadow proxy", "Invisible to the camera but still cast shadows, "
+                                        "light bounce and reflections (EEVEE / Cycles); "
+                                        "hidden in Solid mode"),
+               ("HIDE", "Hide", "Hide them (no shadows from the baked objects)"),
+               ("SHOW", "Show", "Leave them as they are (diagnostic)")],
+        default="PROXY")
+    use_baked: bpy.props.BoolProperty(
+        name="ANB colours on proxies", default=True,
+        description="Proxies wear a material coloured by the ANB model's learned diffuse colour "
+                    "(needs Bake ANB colours once), so bounce light and reflections match")
     motion_scale: bpy.props.FloatProperty(name="While moving", default=0.33, min=0.1, max=1.0,
                                           description="Resolution factor while the camera moves")
     settle: bpy.props.FloatProperty(name="Settle (s)", default=0.3, min=0.05, max=2.0,
@@ -442,7 +636,12 @@ class ANB_PT_panel(bpy.types.Panel):
         col.prop(p, "scale")
         col.prop(p, "motion_scale")
         col.prop(p, "settle")
-        col.prop(p, "hide_originals")
+        col.prop(p, "originals")
+        if p.originals == "PROXY":
+            col.prop(p, "use_baked")
+        col.operator("anb.bake", icon="BRUSH_DATA")
+        if _state.get("bake_msg"):
+            col.label(text=_state["bake_msg"][:60], icon="INFO")
         col.prop(p, "color_mode")
         col.prop(p, "reproject")
         col.prop(p, "depth_mode")
@@ -460,7 +659,7 @@ class ANB_PT_panel(bpy.types.Panel):
                 col.label(text=_state["err"][k:k + 60], icon="ERROR" if k == 0 else "BLANK1")
 
 
-classes = (ANB_Props, ANB_OT_start, ANB_OT_stop, ANB_PT_panel)
+classes = (ANB_Props, ANB_OT_start, ANB_OT_stop, ANB_OT_bake, ANB_PT_panel)
 
 
 def register():

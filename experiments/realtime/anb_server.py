@@ -221,6 +221,49 @@ def recv_exact(conn, n):
     return bytes(buf)
 
 
+@torch.no_grad()
+def bake_colors(obj, pts: torch.Tensor, nrm: torch.Tensor):
+    """Learned DIFFUSE colour (display space, 0..1) of `obj` at world points pts [N,3] with
+    normals nrm [N,3]: nearest tessellated face (BVH), then the same partition-of-unity disk
+    blend the shader uses. -> (rgb [N,3], ok [N] bool; False = no surface within reach)."""
+    from kanshader.render.gather import blend_pou, disk_pose, gather_candidates, gather_pou
+    field = obj.sc.field
+    if getattr(obj, "_bake_pose", None) is None:
+        obj._bake_pose = disk_pose(field, obj.verts)
+    reach = float((obj.bbox[1] - obj.bbox[0]).norm()) * 0.02
+    f, b = obj.tracer.closest_face(pts.contiguous(), reach)
+    ok = f >= 0
+    f = f.clamp(min=0)
+    pc = (b[:, :, None] * obj.verts[obj.tri[f].long()]).sum(1)
+    pc = torch.where(ok[:, None], pc, pts)
+    out = torch.zeros_like(pts)
+    for a in range(0, len(pts), 200_000):                       # bounded memory
+        sl = slice(a, a + 200_000)
+        cand = gather_candidates(field, f[sl])
+        w, wsum = gather_pou(obj.sc.ops, pc[sl], cand, obj._bake_pose, field.sig2, n=nrm[sl])
+        out[sl] = blend_pou(obj.sc.ops, w, wsum, cand, torch.sigmoid(field.diffuse_logit))
+    return out.clamp(0, 1), ok
+
+
+def _handle_bake(conn, objs, req):
+    """request {"type":"bake","target":<t>,"n":N} + N*6 float32 (xyz, normal) ->
+    reply {"n":N,"ok":k} + N*3 float32 display-space diffuse colour (0 where not ok)."""
+    n = int(req["n"])
+    raw = np.frombuffer(recv_exact(conn, n * 24), np.float32).reshape(n, 6)
+    obj = next((o for o in objs if o.name in (req["target"], "multi_" + req["target"])), None)
+    if obj is None or n == 0:
+        rgb = np.zeros((n, 3), np.float32)
+        k = 0
+    else:
+        t = torch.from_numpy(raw.copy()).cuda()
+        c, ok = bake_colors(obj, t[:, :3], Fn.normalize(t[:, 3:], dim=-1))
+        rgb = torch.where(ok[:, None], c, torch.zeros_like(c)).cpu().numpy().astype(np.float32)
+        k = int(ok.sum())
+    head = json.dumps({"n": n, "ok": k, "found": obj is not None}).encode()
+    conn.sendall(struct.pack("<I", len(head)) + head + rgb.tobytes())
+    print(f"[server] bake {req['target']}: {k:,}/{n:,} points on the surface", flush=True)
+
+
 def serve(objs, host, port, render=None):
     render = render or (lambda VP, eye, h, w: composite(objs, VP, eye, h, w))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -236,6 +279,9 @@ def serve(objs, host, port, render=None):
             while True:
                 n = struct.unpack("<I", recv_exact(conn, 4))[0]
                 req = json.loads(recv_exact(conn, n))
+                if req.get("type") == "bake":              # proxy colours for the Blender add-on
+                    _handle_bake(conn, objs, req)
+                    continue
                 h, w = int(req["h"]), int(req["w"])
                 t0 = time.perf_counter()
                 VP, eye = matrices(req)

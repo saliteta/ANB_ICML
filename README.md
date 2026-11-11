@@ -215,7 +215,11 @@ The server rasterizes each object's original (untessellated) mesh. Each covered 
 | Reprojection | Warps the last frame by depth while a new one is in flight, so objects stay attached to the scene while orbiting |
 | Depth | `Auto` uses reversed-Z in Material Preview / Rendered (EEVEE) and normal depth in Solid |
 | Colour | `AgX` undoes Blender's AgX view transform (the baked objects already output display colours), `sRGB`, or `Raw` |
-| Hide Target_* originals | Hides the source meshes while the overlay runs |
+| Originals | `Shadow proxy` (default): the source `Target_*` meshes become invisible to the camera but still cast shadows, bounce light and appear in reflections in EEVEE / Cycles; they are hidden in Solid mode. `Hide`: the old behaviour (no shadows). `Show`: leave them visible |
+| ANB colours on proxies | Proxies wear a material (`ANB_proxy`) coloured by the model's learned diffuse colour, so bounce light and reflections match the overlay. Needs **Bake ANB colours** once |
+| Bake ANB colours | Sends every `Target_*` mesh's vertices to the server. The server finds each vertex's nearest surface point and returns the learned diffuse colour (same disk blend as the shader), stored as the colour attribute `ANB_diffuse`. Works whether or not the overlay is running |
+
+The overlay itself is a 2D image composited by depth, so it cannot cast shadows. The proxies provide the geometry for shadows and indirect light, and the overlay provides what the camera sees. All visibility and material changes are restored on **Stop**. A final F12 render (no overlay) shows the proxies with whatever materials they have at that moment.
 
 `export_target.py` (run with `blender -b … --python`) exports one target as a world-space PLY plus face opacity for training. `test_client.py` / `test_draw.py` are a headless protocol test and an offscreen shader test.
 

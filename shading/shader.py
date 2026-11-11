@@ -22,12 +22,16 @@ Ported from mesh_texture_sg/neural_shader.py:110-141,428-473 and mesh_texture_sg
 """
 from __future__ import annotations
 
+import math
+
 import os
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 import torch.nn.functional as Fn
 
 from kanshader.config import EnvConfig
@@ -82,12 +86,19 @@ class StagedKAN(nn.Module):
         nn.init.zeros_(self.head_rgb.bias)
         self.ide_deg = IDE_DEG
         self.register_buffer("ide_l", sh_deg_vec(IDE_DEG))
+        # Relightable mode (env.relight): stage 3 must not see the reflection DIRECTION, or it
+        # memorises the training environment and ignores the env map. It keeps the roughness
+        # attenuation (same 25 inputs, so the architecture is unchanged).
+        self.no_dir = False
+        self.zero_dir = False
 
     def features(self, pe: torch.Tensor, shn: torch.Tensor, omega_r: torch.Tensor,
-                 ndotv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """(pe [N,39], shn [N,25], omega_r [N,3], ndotv [N,1]) -> (h [N,128], tint [N,3])."""
+                 ndotv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(pe [N,39], shn [N,25], omega_r [N,3], ndotv [N,1])
+        -> (h [N,128], tint [N,3], h_s2 [N,128] the stage-2 latent)."""
         h = self.s1(pe)
         h = self.s2(torch.cat([h, shn], -1))
+        h_s2 = h
         # LOAD-BEARING: roughness and tint are read off the STAGE-2 latent, before s3 overwrites h.
         # Computing them after s3 would silently make them view-conditioned instead of
         # normal-conditioned, with plausible-looking results.
@@ -98,13 +109,26 @@ class StagedKAN(nn.Module):
         atten = torch.exp(-self.ide_l * (self.ide_l + 1) * 0.5 * rough)
         # omega_r is unit by construction from unit n and unit view; it is deliberately NOT
         # renormalized here.
-        ide = sh_basis(omega_r, self.ide_deg) * atten
+        if self.zero_dir:                                # mip_sum: no direction, no roughness
+            ide = torch.zeros_like(atten)
+        elif self.no_dir:
+            ide = atten
+        else:
+            ide = sh_basis(omega_r, self.ide_deg) * atten
         h = self.s3(torch.cat([h, ide, ndotv], -1))      # concat order [h(128), ide(25), n.v(1)]
-        return h, tint
+        return h, tint, h_s2
 
     def to_rgb(self, h: torch.Tensor) -> torch.Tensor:
         """Env-fused feature -> [N,3] specular in LOGIT space (not a colour)."""
         return self.head_rgb(h)
+
+
+@torch.compiler.disable
+def _sb_lookup_eager(env, omega_r, frag_env, h_s2):
+    """Spherical Beta lookup OUTSIDE torch.compile: inside a compiled graph the activation
+    checkpoint is not honoured and the n*n taps x K maps x C features of every fragment are kept
+    for backward (~26 KB/fragment, >20 GB on ball). Eager, sb_lookup checkpoints per tap row."""
+    return env.sb_lookup(omega_r, frag_env, h_s2)        # checkpoints each tap row itself
 
 
 class DeferredShader(nn.Module):
@@ -118,16 +142,77 @@ class DeferredShader(nn.Module):
         self.env = EnvironmentMap(mesh, field, partgraph, res=env_cfg.res,
                                   channels=env_cfg.channels, max_maps=env_cfg.max_maps,
                                   interval=env_cfg.interval, soft_tau_frac=env_cfg.soft_tau,
-                                  width=WIDTH, dev=dev)
+                                  width=WIDTH, dev=dev, mip_levels=env_cfg.mip_levels,
+                                  mip_filter=env_cfg.mip_filter, mip_bias0=env_cfg.mip_bias0,
+                                  init_map=env_cfg.init_map,
+                                  sbeta_taps=(int(env_cfg.sbeta_taps)
+                                              if env_cfg.spec_mode == "sbeta" else 0),
+                                  sbeta_b0=float(env_cfg.sbeta_b0))
+        # spec_mode "splitsum": nvdiffrec's split-sum light model replaces the KAN specular
+        # (created here, after env, so the other modes keep their RNG stream untouched)
+        self.splitsum = env_cfg.spec_mode == "splitsum"
+        if self.splitsum:
+            from kanshader.shading.splitsum import SplitSumLight
+            self.ss = SplitSumLight(int(env_cfg.max_maps), int(env_cfg.ss_res), int(field.N))
+        self.mlp.no_dir = bool(env_cfg.relight)
+        self.env.relight = bool(env_cfg.relight)
+        # spec_mode "mip_sum": the KAN predicts ONLY 6 level logits (softmax weights); the specular
+        # colour is sum_l w_l * Env_l(omega_r) in linear radiance. Stage 3 sees no direction.
+        self.mip_sum = env_cfg.spec_mode == "mip_sum"
+        if self.mip_sum:
+            self.mlp.zero_dir = True
+            self.head_lvl = nn.Linear(WIDTH, int(env_cfg.mip_levels))
+            # plain Linear init: 6 logits, softmax over the levels (uniform-ish at step 0)
+            # Camera response: two GLOBAL scalars (not a colour), out = clip(e * lin^gamma).
+            # Init e = 1, gamma = 1/2.4 (close to sRGB); the reference renders are far more
+            # compressive (ball: ~0.71 * L^0.30), so both are learned.
+            self.log_exposure = nn.Parameter(torch.zeros(()))
+            self.log_gamma = nn.Parameter(torch.tensor(math.log(1 / 2.4)))
+            self.tone = str(env_cfg.tone)              # "learned" | "srgb" | "lut" (e.g. AgX)
+            if self.tone == "lut":
+                lut = torch.as_tensor(np.load(env_cfg.tone_lut), dtype=torch.float32)  # [3,N,N,N]
+                lev = np.load(env_cfg.tone_lut.replace(".npy", "_levels.npy").replace(
+                    "agx_lut_levels", "agx_lut_levels"))
+                self.register_buffer("tone_lut", lut[None].contiguous())             # [1,3,r,g,b]
+                self.lut_n = int(lut.shape[-1])
+                self.lut_lo = float(np.log2(lev[1]))
+                self.lut_hi = float(np.log2(lev[-1]))
+            self.strength = float(env_cfg.strength)    # world Background strength (fixed gain)
+            # Residual light (switched on at env.residual_start): from the stage-3 latent and the
+            # reflection direction, an RGB linear-light term added to diffuse + env specular.
+            # Zero-init output, so switching it on does not change the image.
+            self.res_start = int(env_cfg.residual_start)
+            self.res_on = False
+            if self.res_start >= 0:
+                self.res_net = kan_block(WIDTH + (IDE_DEG + 1) ** 2 + 1, WIDTH, 2)
+                self.head_res = nn.Linear(WIDTH, 3)
+                nn.init.zeros_(self.head_res.weight)
+                nn.init.zeros_(self.head_res.bias)
         self.to(dev)
 
     def forward(self, pe: torch.Tensor, shn: torch.Tensor, omega_r: torch.Tensor,
                 ndotv: torch.Tensor, frag_env: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """-> (spec_logit [N,3] BEFORE the tint multiply, tint [N,3] in (0,1))."""
-        h, tint = self.mlp.features(pe, shn, omega_r, ndotv)
+        h, tint, h_s2 = self.mlp.features(pe, shn, omega_r, ndotv)
+        if self.mip_sum:
+            w = torch.softmax(self.head_lvl(h), dim=-1)               # [N,L], sums to 1
+            lv = self.env.level_radiance(omega_r, frag_env)            # [N,L,3] linear radiance
+            spec = self.strength * (w.unsqueeze(-1) * lv).sum(1)
+            if self.res_on:                                            # 2nd output = residual
+                ide = sh_basis(omega_r, self.mlp.ide_deg)
+                res = self.head_res(self.res_net(torch.cat([h, ide, ndotv], -1)))
+            else:
+                res = torch.zeros_like(spec)
+            return spec, res
+        # Split-sum style level weights, read off the stage-2 latent like roughness/tint
+        # (None when env.mip_levels == 1, which keeps the original single-resolution lookup).
+        mip_w = self.env.mip_weights(h_s2)
         # frag_env arrives as an ARGUMENT, never as an attribute read: env.face_envw is replaced by
         # a fresh tensor on every growth, and a compiled graph would keep the stale one.
-        env_feat = self.env.lookup(omega_r, frag_env)
+        if self.env.sbeta_taps:                  # Spherical Beta convolution of the latent table
+            env_feat = _sb_lookup_eager(self.env, omega_r, frag_env, h_s2)
+        else:
+            env_feat = self.env.lookup(omega_r, frag_env, mip_w)
         h = self.env.fuse(h, env_feat)
         return self.mlp.to_rgb(h), tint
 
@@ -176,19 +261,40 @@ class ShadeContext:
     pose: DiskPose
     ops: Any                     # fused Triton or eager PoU primitives
     capture: dict | None         # None = no capture; a dict receives cand / wn / cov
+    ss_maps: Any = None          # splitsum: per-render prefiltered cubemaps of the active maps
 
 
 def shade_fragments(frag: Fragments, ctx: ShadeContext) -> torch.Tensor:
     """[Ncov] fragments -> [Ncov,3] final colour in [0,1] (pre-composite)."""
     field = ctx.field
-    cand = gather_candidates(field, frag.fid)                       # [Ncov,kmax] int64
-    w, wsum = gather_pou(ctx.ops, frag.pc, cand, ctx.pose, field.sig2)
-    if ctx.capture is not None:                                     # adaptive-env error probe hook
-        ctx.capture["cand"] = cand
-        ctx.capture["wn"] = w / wsum
-        ctx.capture["cov"] = frag.cov
-    # Diffuse: sigmoid BEFORE the PoU blend (opposite convention to the material gate below).
-    diff = blend_pou(ctx.ops, w, wsum, cand, torch.sigmoid(field.diffuse_logit))   # [Ncov,3]
+    if frag.diff is not None:                                       # UV-texture field
+        # Appearance already sampled from the texture (same conventions: sigmoid before the
+        # filter for diffuse, after it for the gate). Error attribution is per FACE.
+        w = wsum = cand = None
+        if ctx.capture is not None:
+            ctx.capture["cand"] = frag.fid[:, None]
+            ctx.capture["wn"] = torch.ones_like(frag.pc[:, :1])
+            ctx.capture["cov"] = frag.cov
+        diff = frag.diff
+    else:
+        cand = gather_candidates(field, frag.fid)                   # [Ncov,kmax] int64
+        w, wsum = gather_pou(ctx.ops, frag.pc, cand, ctx.pose, field.sig2, n=frag.n)
+        if ctx.capture is not None:                                 # adaptive-env error probe hook
+            ctx.capture["cand"] = cand
+            ctx.capture["wn"] = w / wsum
+            ctx.capture["cov"] = frag.cov
+        # Diffuse: sigmoid BEFORE the PoU blend (opposite convention to the material gate below).
+        diff = blend_pou(ctx.ops, w, wsum, cand, torch.sigmoid(field.diffuse_logit))   # [Ncov,3]
+    if getattr(ctx.env, "relight", False):
+        # Relightable: the blended disk colour is an ALBEDO lit by the env map's Lambertian
+        # irradiance at the shading normal (normalized so the training env averages to 1).
+        diff = diff * ctx.env.irradiance(frag.n, ctx.env.face_envw[frag.fid])
+
+    if ctx.ss_maps is not None:                                     # TRUE split-sum (no KAN)
+        ss = _raw_shader(ctx.shader).ss
+        ks = blend_pou(ctx.ops, w, wsum, cand, ss.ss_ks)                # [Ncov,3] occ/rough/metal
+        out = ss.shade(ctx.ss_maps, diff, ks, frag.n, frag.view, ctx.env.face_envw[frag.fid])
+        return _with_alpha(out, ctx, w, wsum, cand, frag)
 
     n = frag.n
     view = frag.view                                                # outgoing (surface -> camera)
@@ -215,14 +321,92 @@ def shade_fragments(frag: Fragments, ctx: ShadeContext) -> torch.Tensor:
         c_s = torch.cat(_cs, 0)
         tint = torch.cat(_ti, 0)
 
+    if getattr(_raw_shader(ctx.shader), "mip_sum", False):
+        # linear-light composite: diffuse (baked) + gate * env radiance, then the learned global
+        # camera response clip(e * lin^gamma)
+        sh = _raw_shader(ctx.shader)
+        g = torch.sigmoid(_gate_logit(frag, ctx, w, wsum, cand))
+        d_lin = _srgb_to_lin(diff)
+        s_lin = g * c_s
+        r_lin = tint                                    # mip_sum: the residual light [N,3]
+        if DECOMP is not None:                          # decomposition probe (analysis only)
+            DECOMP.setdefault("diffuse", []).append(d_lin.detach())
+            DECOMP.setdefault("env_spec", []).append(s_lin.detach())
+            DECOMP.setdefault("residual", []).append(r_lin.detach())
+            DECOMP.setdefault("gate", []).append(g.detach())
+        lin = (d_lin + s_lin + r_lin).clamp(min=0)
+        if getattr(sh, "legacy_srgb", False) or getattr(sh, "tone", "learned") == "srgb":
+            out = _lin_to_srgb(lin.clamp(0, 1))
+        elif getattr(sh, "tone", "learned") == "lut":
+            out = apply_tone_lut(sh, lin)
+        else:
+            out = (sh.log_exposure.exp() * lin.clamp(min=1e-6) ** sh.log_gamma.exp()).clamp(0, 1)
+        return _with_alpha(out, ctx, w, wsum, cand, frag)
     spec = tint * c_s                                               # Ref-NeRF specular colour cap
     # Material gate: sigmoid AFTER the PoU blend of the LOGITS. Blending logits then squashing is a
     # different function from blending sigmoids, and the difference is largest exactly at material
     # boundaries -- which is where the inspectability claim lives.
-    refl_gate = torch.sigmoid(blend_pou(ctx.ops, w, wsum, cand, field.refl_logit))   # [Ncov,1]
+    refl_gate = torch.sigmoid(_gate_logit(frag, ctx, w, wsum, cand))   # [Ncov,1]
     spec_eff = refl_gate * spec
     base = torch.logit(diff.clamp(DIFF_CLAMP_LO, DIFF_CLAMP_HI))    # additive base in logit space
-    return torch.sigmoid(base + spec_eff)
+    return _with_alpha(torch.sigmoid(base + spec_eff), ctx, w, wsum, cand, frag)
+
+
+DECOMP: dict | None = None      # set to {} by analysis tools to capture the light components
+
+
+def _raw_shader(m):
+    return getattr(m, "_orig_mod", m)
+
+
+def _gate_logit(frag, ctx, w, wsum, cand):
+    """Material-gate LOGIT per fragment: texture sample or PoU blend of the disks."""
+    if frag.refl is not None:
+        return frag.refl
+    return blend_pou(ctx.ops, w, wsum, cand, ctx.field.refl_logit)
+
+
+def _with_alpha(rgb, ctx, w, wsum, cand, frag=None):
+    """Append the opacity (sigmoid AFTER the PoU blend / texture filter, like the gate)."""
+    fo = getattr(ctx.field, "face_opacity", None)
+    if fo is not None and frag is not None:                         # fixed material opacity
+        op = fo[frag.fid][:, None]
+        ndv = (frag.n * frag.view).sum(-1, keepdim=True).abs().clamp(0, 1)
+        f0 = ctx.field.fresnel_f0
+        fr = f0 + (1 - f0) * (1 - ndv) ** 5                         # Schlick
+        return torch.cat([rgb, 1 - (1 - op) * (1 - fr)], -1)
+    al = getattr(ctx.field, "alpha_logit", None)
+    if al is None:
+        return rgb
+    if frag is not None and frag.alpha is not None:                 # UV texture
+        return torch.cat([rgb, torch.sigmoid(frag.alpha)], -1)
+    a = torch.sigmoid(blend_pou(ctx.ops, w, wsum, cand, al))
+    return torch.cat([rgb, a], -1)
+
+
+def apply_tone_lut(sh, lin: torch.Tensor) -> torch.Tensor:
+    """Exact display transform tabulated by Blender (agx_lut.py): [N,3] linear -> [N,3] display.
+    Grid levels per channel: 0, then 2^e for e evenly spaced in [lut_lo, lut_hi]; trilinear in
+    that (log) index space, differentiable through grid_sample."""
+    n = sh.lut_n
+    x = lin.clamp(min=0)
+    lo = 2.0 ** sh.lut_lo
+    idx = torch.where(x <= lo, x / lo,
+                      1 + (torch.log2(x.clamp(min=lo)) - sh.lut_lo) * (n - 2) / (sh.lut_hi - sh.lut_lo))
+    g = (idx.clamp(0, n - 1) / (n - 1) * 2 - 1)                    # [N,3] in (r,g,b) order
+    grid = g[:, [2, 1, 0]].view(1, -1, 1, 1, 3)                    # grid (x,y,z) = (b,g,r)
+    out = Fn.grid_sample(sh.tone_lut, grid, mode="bilinear", padding_mode="border",
+                         align_corners=True)                        # [1,3,N,1,1]
+    return out[0, :, :, 0, 0].T.clamp(0, 1)
+
+
+def _srgb_to_lin(c: torch.Tensor) -> torch.Tensor:
+    c = c.clamp(0, 1)
+    return torch.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def _lin_to_srgb(c: torch.Tensor) -> torch.Tensor:
+    return torch.where(c <= 0.0031308, 12.92 * c, 1.055 * c.clamp(min=1e-8) ** (1 / 2.4) - 0.055)
 
 
 def make_shade_fn(field: DiskField, shader: nn.Module, env: EnvironmentMap,
@@ -234,11 +418,21 @@ def make_shade_fn(field: DiskField, shader: nn.Module, env: EnvironmentMap,
     growth is visible immediately. The disk pose is built ONCE per render from the live verts, so
     image gradients reach the mesh vertices through the barycentric weights.
     """
-    pose = disk_pose(field, verts)
-    ctx = ShadeContext(field=field, shader=shader, env=env, pose=pose, ops=ops, capture=capture)
+    pose = None if getattr(field, "is_texture", False) else disk_pose(field, verts)
+    ss = getattr(_raw_shader(shader), "ss", None)
+    ss_maps = ss.build(int(env.n)) if getattr(_raw_shader(shader), "splitsum", False) else None
+    ctx = ShadeContext(field=field, shader=shader, env=env, pose=pose, ops=ops, capture=capture,
+                       ss_maps=ss_maps)
 
-    def _shade(frag: Fragments) -> torch.Tensor:
-        return shade_fragments(frag, ctx)
+    def _shade(frag: Fragments, layer: int = 0) -> torch.Tensor:
+        if layer == 0:
+            return shade_fragments(frag, ctx)
+        # deeper peeled layers: same shading, but never overwrite the error-probe capture
+        cap, ctx.capture = ctx.capture, None
+        try:
+            return shade_fragments(frag, ctx)
+        finally:
+            ctx.capture = cap
 
     return _shade
 

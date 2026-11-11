@@ -41,6 +41,18 @@ from kanshader.eval import DiskErrorProbe, Evaluator, field_state
 from kanshader.scene import Scene, make_render_fns
 
 
+MIP_SUM_REFL_INIT = -2.0
+SPLITSUM_LR = 0.01             # nvdiffrec learning_rate[1] (materials + light)
+
+
+def diffuse_boost(step: int, optim) -> float:
+    """x boost at step 0, cosine down to x1 at diffuse_boost_steps."""
+    b, n = float(optim.diffuse_boost), int(optim.diffuse_boost_steps)
+    if b == 1.0 or n <= 0 or step >= n:
+        return 1.0
+    return 1.0 + (b - 1.0) * 0.5 * (1.0 + math.cos(math.pi * step / n))
+
+
 def lr_factor(step: int, steps: int, lr_decay: float, lr_decay_start: float) -> float:
     """Hold at the base LR for the first `lr_decay_start` of training, then cosine-anneal to
     `lr_decay` x base by the final step. Every group is scaled by the SAME factor.
@@ -69,7 +81,17 @@ def build_optimizer(scene: Scene, cfg: Config) -> tuple[torch.optim.Adam, list[f
     """
     # scene.shader is the RAW module; the compiled wrapper shares the same Parameter objects,
     # but the optimizer must hold the canonical handle.
-    groups = scene.field.param_groups(cfg.optim, list(scene.shader.parameters()))
+    tone = [p for n, p in scene.shader.named_parameters()
+            if (n in ("log_exposure", "log_gamma") and getattr(scene.shader, "tone", "learned") == "learned")
+            or n == "bg_logit"]
+    ss = [p for n, p in scene.shader.named_parameters() if n.startswith("ss.")]
+    tone_ids = {id(p) for p in tone + ss}
+    groups = scene.field.param_groups(
+        cfg.optim, [p for p in scene.shader.parameters() if id(p) not in tone_ids])
+    if tone:                                   # global camera response (mip_sum): own, faster lr
+        groups.append({"params": tone, "lr": float(cfg.optim.lr_diffuse), "weight_decay": 0.0})
+    if ss:                                     # splitsum light + per-disk ks: nvdiffrec's mat lr
+        groups.append({"params": ss, "lr": SPLITSUM_LR, "weight_decay": 0.0})
     opt = torch.optim.Adam(groups, betas=ADAM_BETAS, eps=ADAM_EPS, weight_decay=WEIGHT_DECAY)
     base_lrs = [g["lr"] for g in opt.param_groups]         # zipped POSITIONALLY with the groups
     return opt, base_lrs
@@ -90,6 +112,19 @@ def run_training(scene: Scene, cfg: Config) -> float:
     steps = int(cfg.optim.steps)
     accum = max(1, int(cfg.optim.accum_views))
 
+    if getattr(field, "refract", False):
+        # hybrid glass: glass disks start with (almost) no diffuse colour -- the model's colour on
+        # glass is the reflection; transmission is traced
+        with torch.no_grad():
+            gd = field.face_opacity[field.face_of_disk] < 0.999
+            field.diffuse_logit[gd] = math.log(0.02 / 0.98)
+        print(f"[refract] {int(gd.sum()):,} glass disks, IOR {field.ior}, "
+              f"{field.max_bounces} bounces", flush=True)
+    if getattr(scene.shader, "mip_sum", False):
+        # the env specular is at full strength from step 0 (no zero-init head), so start the
+        # material gate mostly closed (sigmoid(-2) ~ 0.12) instead of the original 0.98
+        with torch.no_grad():
+            field.refl_logit.fill_(MIP_SUM_REFL_INIT)
     opt, base_lrs = build_optimizer(scene, cfg)
     fns = make_render_fns(scene, cfg)
 
@@ -100,9 +135,25 @@ def run_training(scene: Scene, cfg: Config) -> float:
                            load_gt_fn=lambda p: load_gt(p, dev, cfg.paths.white_bg),
                            train_frames=train_frames, n_disks=field.N, dev=dev)
 
+    ctrl = None
+    if getattr(field, "adaptive", False):
+        from kanshader.geometry.adapt import DensityController
+        ctrl = DensityController(field, opt, cfg.adapt, steps, probe=probe, env=env)
+        print(f"[adapt] weight={cfg.adapt.weight} prune={cfg.adapt.prune} "
+              f"densify={cfg.adapt.densify} score={cfg.adapt.score} rounds every "
+              f"{cfg.adapt.every} views in [{cfg.adapt.start}, {ctrl.stop}]", flush=True)
+
     # GT preload. Unlike the source (which trained against GT over BLACK while evaluating over
     # white), both paths use cfg.paths.white_bg -- inert on every reported run, see README.
     gts = [load_gt(p, dev, cfg.paths.white_bg) for _, p in train_frames]
+    gt_alpha = None
+    if cfg.alpha.enabled and cfg.alpha.mode == "learned":  # GT coverage/opacity for the alpha loss
+        import imageio.v2 as _iio
+        gt_alpha = []
+        for _, p in train_frames:
+            g = _iio.imread(p)
+            gt_alpha.append(torch.tensor(g[..., 3].astype(np.float32) / 255.0, device=dev)
+                            if g.ndim == 3 and g.shape[-1] == 4 else None)
 
     # scene.shader_c is the (possibly compiled) forward handle; scene.shader is always the raw
     # module and is what the optimizer, the checkpoint and env.grow() go through.
@@ -110,6 +161,11 @@ def run_training(scene: Scene, cfg: Config) -> float:
     print(f"[train] {steps} steps, accum {accum} views ({steps // accum} optimizer steps), "
           f"ssaa {cfg.optim.ssaa}, lr hold {cfg.optim.lr_decay_start:.0%} then cosine to "
           f"x{cfg.optim.lr_decay}, shader compile {'ON' if compiled else 'OFF'}", flush=True)
+
+    viewer = None
+    if cfg.viewer.enabled:
+        from kanshader.viewer import LiveViewer            # viser is an optional dependency
+        viewer = LiveViewer(cfg.viewer, scene.cameras, fns.render, steps)
 
     best_psnr = BEST_PSNR_INIT
     rng = np.random.default_rng(VIEW_SAMPLING_SEED)        # ONE integers() draw per iteration
@@ -121,8 +177,14 @@ def run_training(scene: Scene, cfg: Config) -> float:
         # Allocator poll BEFORE the forward pass, so the step at the milestone already renders
         # with the new map layout. A failed grow() is a no-op and is retried next interval.
         if env.can_grow() and step > 0 and step % int(cfg.env.interval) == 0:
-            env.grow(step, probe.disk_error_attrib, out_dir)
+            grown = env.grow(step, probe.disk_error_attrib, out_dir)
+            if grown and getattr(scene.shader, "splitsum", False):
+                scene.shader.ss.copy_map(env.n - 1, env.last_parent)   # warm-start the cubemap
 
+        rs = getattr(scene.shader, "res_start", -1)
+        if rs >= 0 and step == rs and not scene.shader.res_on:
+            scene.shader.res_on = True                     # residual-light branch joins here
+            print(f"[residual] residual light branch ON at step {step}", flush=True)
         i = int(rng.integers(len(train_frames)))           # uniform WITH replacement, not an epoch
         c2w = train_frames[i][0]
         gt = gts[i]
@@ -131,16 +193,42 @@ def run_training(scene: Scene, cfg: Config) -> float:
         l1 = Fn.l1_loss(img, gt)                                              # HWC
         ss_l = 1 - ssim(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])  # [1,3,H,W]
         loss = torch.lerp(l1, ss_l, cfg.optim.ssim_lambda)   # (1-lam)*L1 + lam*(1-SSIM)
+        if gt_alpha is not None and gt_alpha[i] is not None and scene.renderer.last_alpha is not None:
+            loss = loss + cfg.alpha.loss_weight * Fn.l1_loss(scene.renderer.last_alpha, gt_alpha[i])
 
+        if getattr(scene.shader, "splitsum", False):       # nvdiffrec's light white-balance reg
+            loss = loss + scene.shader.ss.regularizer(int(env.n))
         # /accum gives the MEAN loss over the window, so the effective LR is independent of it.
         (loss / accum).backward()
 
         f = lr_factor(step, steps, cfg.optim.lr_decay, cfg.optim.lr_decay_start)
         for g, b in zip(opt.param_groups, base_lrs):       # applied AFTER backward, BEFORE step
             g["lr"] = b * f
+        boost = diffuse_boost(step, cfg.optim)
+        if boost != 1.0:                                   # group 0 is diffuse_logit
+            opt.param_groups[0]["lr"] *= boost
         if (step + 1) % accum == 0:                        # a trailing partial window is dropped
+            de = int(cfg.optim.diag_every)
+            diag = de > 0 and ((step + 1) % de < accum)
+            if diag:
+                gd = field.diffuse_logit.grad
+                before = field.diffuse_logit.detach().clone()
             opt.step()
+            if getattr(scene.shader, "splitsum", False):   # nvdiffrec: light >= 0, ks in range
+                scene.shader.ss.clamp_()
+            if diag:
+                gn = (gd.reshape(-1, 3).norm(dim=1) if gd is not None
+                      else torch.zeros(field.diffuse_logit.numel() // 3, device=dev))
+                hit = gn > 0
+                mv = (field.diffuse_logit.detach() - before).reshape(-1, 3).norm(dim=1)
+                col = torch.sigmoid(field.diffuse_logit.detach()).reshape(-1, 3)
+                print(f"[diag @{step + 1}] diffuse lr {opt.param_groups[0]['lr']:.3g} | disks with "
+                      f"grad {float(hit.float().mean()):.1%} | |g| med {float(gn[hit].median()) if hit.any() else 0:.2e} "
+                      f"| logit step med {float(mv[hit].median()) if hit.any() else 0:.3f} | mean colour "
+                      f"{[round(x, 3) for x in col.mean(0).tolist()]}", flush=True)
             opt.zero_grad(set_to_none=True)
+            if ctrl is not None and ctrl.due(step + 1):     # grads are empty here: safe to resize
+                ctrl.step(step + 1)
 
         pbar.set_postfix(loss=f"{loss.item():.4f}", best=f"{best_psnr:.2f}")
         if (step + 1) % max(1, steps // 10) == 0 or step == 0:
@@ -158,6 +246,11 @@ def run_training(scene: Scene, cfg: Config) -> float:
                            os.path.join(out_dir, CKPT_BEST_NAME))
                 print(f"    -> new best {p:.2f} dB -> {CKPT_BEST_NAME}", flush=True)
 
+        if viewer is not None:                             # renders on this thread, after the step
+            viewer.tick(step, loss.item(), best_psnr, env.n)
+
+    if ctrl is not None:
+        print(f"[adapt] final N {field.N:,}", flush=True)
     elapsed = time.time() - t0
     print(f"[train] {steps} steps in {elapsed/60:.1f} min "
           f"({1000*elapsed/max(1, steps):.1f} ms/step)", flush=True)
@@ -165,4 +258,14 @@ def run_training(scene: Scene, cfg: Config) -> float:
     env.save_regions(out_dir)                              # also kept for external tooling
     print(f"done -> {out_dir}/{CKPT_FINAL_NAME} (best {best_psnr:.2f} dB -> {CKPT_BEST_NAME})",
           flush=True)
+    if viewer is not None:
+        if cfg.viewer.keep_alive:
+            print("[viewer] training done; serving the final model (Ctrl-C to exit)", flush=True)
+            try:
+                while True:
+                    viewer.tick(steps - 1, loss.item(), best_psnr, env.n)
+                    time.sleep(0.03)
+            except KeyboardInterrupt:
+                pass
+        viewer.close()
     return best_psnr

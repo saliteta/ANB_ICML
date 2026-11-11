@@ -78,6 +78,43 @@ class EnvConfig:
     # routing leaves a visible seam at region borders; this replaces it with a blend of width
     # ~tau (see constants.ENV_SOFT_WEIGHT_FORMULA).
     soft_tau: float = 0.03
+    # Split-sum style multi-resolution lookup. 1 = the original single-resolution lookup
+    # (bitwise identical: no extra parameters, same RNG stream). L > 1 builds an L-level pyramid
+    # of every env map with 2x2 averaging kernels (level l is res/2^l x 2res/2^l), samples all
+    # levels at the reflection direction, and blends them with per-fragment softmax weights
+    # predicted from the stage-2 KAN latent (the same normal-conditioned latent as roughness).
+    mip_levels: int = 1
+    mip_filter: str = "box"   # "box": fixed 2x2 average | "learned": per-level depthwise 2x2
+                              # stride-2 conv, initialized to the box average
+    mip_bias0: float = 0.0    # initial logit bonus of the finest level (0 = uniform start)
+    # Known environment: a [channels,res,2*res] .npy of log1p(radiance) in the lookup convention
+    # (experiments/align_envmap.py). Map 0 is fixed to it; carved part maps start from it and
+    # fine-tune a residual. Needs channels=3 for an RGB map.
+    init_map: str = ""
+    # Relightable shading (needs init_map): the KAN no longer sees the reflection direction
+    # (env lookup only) and the diffuse colour is an albedo lit by the map's SH irradiance.
+    relight: bool = False
+    # "kan": the original (KAN + IDE + env_mlp predict the specular colour) | "mip_sum": the KAN
+    # predicts only per-level weights; specular = sum_l w_l * Env_l(omega_r) (needs init_map)
+    spec_mode: str = "kan"
+    # mip_sum only: camera response ("learned": clip(e * lin^gamma) with 2 learned scalars |
+    # "srgb": Blender 'Standard' view transform), fixed env gain (Blender world Background
+    # strength), and the step at which the residual-light branch switches on (-1 = never).
+    tone: str = "learned"
+    tone_lut: str = ""         # tone=lut: [3,N,N,N] .npy (+ *_levels.npy) tabulated by Blender
+    strength: float = 1.0
+    residual_start: int = -1
+    # spec_mode "sbeta": the stage-2 KAN latent predicts a Spherical Beta lobe around the
+    # reflection direction, K(theta) = max(0, cos theta)^(4 e^b) (the Deformable-Beta-Splatting
+    # spherical beta); the LEARNABLE latent env table is convolved with it by an n x n grid of taps
+    # (azimuthal-equidistant around omega_r, support rho = min(3/sqrt(beta), pi/2), solid-angle
+    # weighted, normalized), then decoded by env_mlp + head_rgb exactly like spec_mode "kan".
+    sbeta_taps: int = 9
+    sbeta_b0: float = 3.2      # initial b: beta = 4 e^3.2 ~ 98, i.e. a ~0.1 rad lobe
+    # spec_mode "splitsum": TRUE split-sum, nvdiffrec's light model in place of the KAN
+    # (shading/splitsum.py): per-region learned RGB cubemaps (ss_res^2 per face), GGX-prefiltered
+    # mips indexed by roughness + the BRDF FG LUT; per-disk (occlusion, roughness, metallic).
+    ss_res: int = 512
 
 
 @dataclass
@@ -92,6 +129,11 @@ class OptimConfig:
     ssaa: int = 1              # supersampling for the TRAINING forward pass
 
     lr_diffuse: float = 1e-2   # per-disk diffuse logits, and refl_logit (the material gate)
+    # Warm boost of the DIFFUSE group only: lr x boost at step 0, cosine-decaying to x1 at
+    # diffuse_boost_steps (then the global schedule as usual). 1 = off.
+    diffuse_boost: float = 1.0
+    diffuse_boost_steps: int = 0
+    diag_every: int = 0        # >0: log per-disk diffuse gradient diagnostics every N steps
     lr_neural: float = 1e-3    # every shader parameter: KAN blocks, heads, env_mlp, env tables
     lr_center: float = 5e-3    # bary_logit -- disk centre sliding within its host triangle
     lr_scale: float = 1e-2     # log_scale -- the two anisotropic tangent radii
@@ -118,12 +160,86 @@ class EvalConfig:
 
 
 @dataclass
+class ViewerConfig:
+    """Live viser viewer during training. Off by default; has no effect on the trained model."""
+
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = 8080
+    every: int = 20           # render for connected clients at most once per this many steps
+    jpeg_quality: int = 90
+    keep_alive: bool = False  # after training, keep serving the final model until Ctrl-C
+
+
+@dataclass
+class FieldConfig:
+    """Which appearance field carries diffuse colour + the material gate (+ opacity)."""
+
+    kind: str = "disks"       # "disks": 2D Gaussian disks (capacity.*) | "uvtex": UV texture
+    tex_res: int = 1000       # uvtex: res x res texels (1000^2 = 1M, the disk count)
+    uv_atlas: str = ""        # uvtex: npz from experiments/make_uv_atlas.py
+
+
+@dataclass
+class AlphaConfig:
+    """Learned per-disk opacity with depth-peeled layers (cut-outs, sub-pixel fringes)."""
+
+    enabled: bool = False
+    # "learned": per-disk opacity trained against the GT alpha | "material": FIXED per-face
+    # opacity from the source materials (alpha x (1 - transmission)) with a Schlick Fresnel
+    # floor, alpha = 1 - (1 - op)(1 - F(n.v)); no alpha loss (glass is opaque in the GT alpha)
+    mode: str = "learned"
+    face_opacity: str = ""     # material: [F_original] float .npy, in the PLY's face order
+    fresnel_f0: float = 0.04
+    # material mode only: hybrid glass. The model shades the glass REFLECTION; transmission is
+    # ray traced (Snell refraction through every glass interface, BVH) to the first opaque surface,
+    # which the model shades seen along the bent ray; escaping rays read a learnable background map.
+    refract: bool = False
+    ior: float = 1.5
+    max_bounces: int = 4
+    bg_res: int = 64           # background map: bg_res x 2*bg_res lat-long
+    layers: int = 2            # depth-peeled layers composited front to back
+    init_logit: float = 4.0    # sigmoid(4) = 0.98: start opaque
+    loss_weight: float = 1.0   # L1 on the rendered vs GT alpha (added to the RGB loss)
+
+
+@dataclass
+class AdaptConfig:
+    """Adaptive disk density, 3DGS-style: a trainable per-disk PoU weight, pruning of
+    low-weight disks and densification by splitting the disks with the largest per-view
+    gradient (or train-set error). All off by default -> the original fixed 1M field."""
+
+    weight: bool = False       # trainable per-disk log-amplitude a = exp(log_amp), init 0
+    lr_weight: float = 1e-2
+    prune: bool = False        # drop disks whose weight (median-normalized) < prune_weight
+    prune_weight: float = 0.05
+    max_prune_frac: float = 0.1   # per round, of the current N
+    # weight: low PoU weight | redundancy: leave-one-out residual < redund_tol (the disk is
+    # predictable from its k neighbours: low local entropy) | both
+    prune_mode: str = "weight"
+    redund_tol: float = 0.01      # in colour / gate units ([0,1]); ~2.5/255
+    redund_k: int = 16
+    densify: bool = False      # split the top `split_frac` disks by score
+    score: str = "grad"        # grad: mean per-view |dL/d centre| | color: mean per-view
+                               # |dL/d diffuse| | error: train-set PoU-attributed L1
+    split_frac: float = 0.05   # per round, of the current N
+    max_disks: int = 0         # 0 = no cap
+    start: int = 2000          # first round (rendered views)
+    stop_frac: float = 0.5     # last round at this fraction of optim.steps
+    every: int = 2000          # rendered views between rounds (multiple of accum_views)
+
+
+@dataclass
 class Config:
     paths: PathsConfig = _field(default_factory=PathsConfig)
     capacity: CapacityConfig = _field(default_factory=CapacityConfig)
     env: EnvConfig = _field(default_factory=EnvConfig)
     optim: OptimConfig = _field(default_factory=OptimConfig)
     eval: EvalConfig = _field(default_factory=EvalConfig)
+    viewer: ViewerConfig = _field(default_factory=ViewerConfig)
+    adapt: AdaptConfig = _field(default_factory=AdaptConfig)
+    alpha: AlphaConfig = _field(default_factory=AlphaConfig)
+    field: FieldConfig = _field(default_factory=FieldConfig)
 
 
 def load_config(path: str | None = None, overrides: Sequence[str] | None = None) -> Config:
@@ -197,6 +313,45 @@ def validate_config(cfg: Config, *, for_training: bool) -> None:
             raise SystemExit(f"[config] optim.{name} must be >= 1")
     if cfg.eval.eval_ssaa < 1:
         raise SystemExit("[config] eval.eval_ssaa must be >= 1")
+    if cfg.env.mip_levels < 1 or cfg.env.res >> (cfg.env.mip_levels - 1) < 1:
+        raise SystemExit(f"[config] env.mip_levels={cfg.env.mip_levels} must be >= 1 and leave "
+                         f"the coarsest level >= 1 row (env.res={cfg.env.res})")
+    if cfg.env.mip_filter not in ("box", "learned"):
+        raise SystemExit(f"[config] env.mip_filter must be 'box' or 'learned', "
+                         f"got {cfg.env.mip_filter!r}")
+    if cfg.adapt.score not in ("grad", "color", "error"):
+        raise SystemExit(f"[config] adapt.score must be grad|color|error, got {cfg.adapt.score!r}")
+    if (cfg.adapt.prune or cfg.adapt.densify) and cfg.adapt.every % cfg.optim.accum_views:
+        raise SystemExit("[config] adapt.every must be a multiple of optim.accum_views")
+    if cfg.adapt.prune_mode not in ("weight", "redundancy", "both"):
+        raise SystemExit(f"[config] adapt.prune_mode must be weight|redundancy|both")
+    if cfg.adapt.prune and cfg.adapt.prune_mode != "redundancy" and not cfg.adapt.weight:
+        raise SystemExit("[config] adapt.prune on the weight needs adapt.weight")
+    if cfg.alpha.mode not in ("learned", "material"):
+        raise SystemExit("[config] alpha.mode must be learned|material")
+    if cfg.alpha.enabled and cfg.alpha.mode == "material" and not cfg.alpha.face_opacity:
+        raise SystemExit("[config] alpha.mode=material needs alpha.face_opacity")
+    if cfg.field.kind not in ("disks", "uvtex"):
+        raise SystemExit(f"[config] field.kind must be 'disks' or 'uvtex', got {cfg.field.kind!r}")
+    if cfg.env.tone not in ("learned", "srgb", "lut"):
+        raise SystemExit("[config] env.tone must be learned|srgb|lut")
+    if cfg.env.tone == "lut" and not cfg.env.tone_lut:
+        raise SystemExit("[config] env.tone=lut needs env.tone_lut")
+    if cfg.env.spec_mode not in ("kan", "mip_sum", "sbeta", "splitsum"):
+        raise SystemExit("[config] env.spec_mode must be kan|mip_sum|sbeta|splitsum")
+    if cfg.env.spec_mode == "splitsum" and (cfg.field.kind != "disks" or cfg.env.init_map
+                                            or cfg.env.relight or cfg.env.mip_levels != 1):
+        raise SystemExit("[config] env.spec_mode=splitsum needs field.kind=disks, no init_map / "
+                         "relight, env.mip_levels=1")
+    if cfg.env.spec_mode == "sbeta" and (cfg.env.mip_levels != 1 or cfg.env.init_map):
+        raise SystemExit("[config] env.spec_mode=sbeta uses the learnable latent table: needs "
+                         "env.mip_levels=1 and no env.init_map")
+    if cfg.env.spec_mode == "mip_sum" and not (cfg.env.init_map and cfg.env.mip_levels > 1):
+        raise SystemExit("[config] env.spec_mode=mip_sum needs env.init_map and env.mip_levels > 1")
+    if cfg.env.relight and not cfg.env.init_map:
+        raise SystemExit("[config] env.relight needs env.init_map")
+    if cfg.viewer.every < 1:
+        raise SystemExit("[config] viewer.every must be >= 1")
 
 
 def check_defaults_match_yaml(path: str | None = None) -> list[str]:

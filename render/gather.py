@@ -22,6 +22,10 @@ import torch
 
 from kanshader.constants import TRAIN_GEOM, WSUM_CLAMP
 
+# Clamp of the trainable per-disk log-amplitude (inside autograd, like log_scale's). Kept here,
+# not in constants.py, because constants.py is hashed into the checkpoint arch fingerprint.
+LOG_AMP_MIN, LOG_AMP_MAX = -12.0, 6.0
+
 if TYPE_CHECKING:  # geometry never imports render, but keeping this out of runtime keeps the
     from kanshader.geometry.field import DiskField  # render layer importable on its own.
 
@@ -43,6 +47,8 @@ class DiskPose:
     t2e: torch.Tensor
     is1: torch.Tensor
     is2: torch.Tensor
+    amp: torch.Tensor | None = None    # [N] kernel amplitude (simplified layouts only)
+    dn: torch.Tensor | None = None     # [N,3] disk normal (normal-aware simplified layouts only)
 
 
 def disk_pose(field: "DiskField", verts: torch.Tensor) -> DiskPose:
@@ -64,7 +70,13 @@ def disk_pose(field: "DiskField", verts: torch.Tensor) -> DiskPose:
     # The clamp is INSIDE autograd on purpose: its hard zero gradient at [0.25, 4]*sigma is
     # part of the trained dynamics.
     s = field.log_scale.clamp(field.s_lo, field.s_hi).exp()        # [N,2] tangent radii
-    return DiskPose(cen=cen, t1e=t1e, t2e=t2e, is1=1.0 / s[:, 0], is2=1.0 / s[:, 1])
+    # Per-disk kernel amplitude a*exp(-q): trainable (adaptive weight) or a fixed buffer
+    # (simplified layouts). In the normalized PoU only RELATIVE amplitudes matter.
+    la = getattr(field, "log_amp", None)
+    amp = (la.clamp(LOG_AMP_MIN, LOG_AMP_MAX).exp() if la is not None
+           else getattr(field, "amp", None))
+    return DiskPose(cen=cen, t1e=t1e, t2e=t2e, is1=1.0 / s[:, 0], is2=1.0 / s[:, 1],
+                    amp=amp, dn=getattr(field, "dnorm", None))
 
 
 def gather_candidates(field: "DiskField", fid: torch.Tensor) -> torch.Tensor:
@@ -82,6 +94,7 @@ def gather_pou(
     cand: torch.Tensor,
     pose: DiskPose,
     sig2: float,
+    n: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Unnormalized Gaussian PoU weights and their clamped denominator.
 
@@ -90,6 +103,10 @@ def gather_pou(
     silhouette-adjacent pixels.
     """
     w = ops.pou_weights(pc, cand, pose.cen, pose.t1e, pose.t2e, sig2, pose.is1, pose.is2)
+    if pose.amp is not None:                       # a * exp(-q): mass-conserving merged disks
+        w = w * pose.amp[cand]
+    if pose.dn is not None and n is not None:      # normal-aware: no leaking through thin walls
+        w = w * (n[:, None, :] * pose.dn[cand]).sum(-1).clamp_min(1e-4)
     wsum = w.sum(1, keepdim=True).clamp(min=WSUM_CLAMP)
     return w, wsum
 

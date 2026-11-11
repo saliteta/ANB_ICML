@@ -60,6 +60,13 @@ def field_state(field, shader: torch.nn.Module, env) -> dict[str, Any]:
     """Trainable state -> a torch.save-able dict of pure tensors (+ the arch fingerprint str),
     so it round-trips under the torch>=2.6 `weights_only=True` default."""
     fs = field.state_dict()                               # cpu tensors, the 5 per-disk params
+    if getattr(field, "is_texture", False):               # UV-texture field: texture params
+        ck = {"diffuse_logit": fs["diffuse_logit"], "shader": _raw(shader).state_dict(),
+              "refl_logit": fs["refl_logit"], "env_regions": env.region_state(),
+              "arch": ARCH_FINGERPRINT, "field_kind": "uvtex"}
+        if "alpha_logit" in fs:
+            ck["alpha_logit"] = fs["alpha_logit"]
+        return ck
     missing = [k for k in _FIELD_KEYS if k not in fs]
     if missing:
         raise KeyError(f"field.state_dict() is missing {missing}")
@@ -74,6 +81,10 @@ def field_state(field, shader: torch.nn.Module, env) -> dict[str, Any]:
         "arch": ARCH_FINGERPRINT,                         # detects a later edit to constants.py
     }
     assert tuple(ck.keys()) == tuple(CKPT_KEYS), (tuple(ck.keys()), tuple(CKPT_KEYS))
+    if getattr(field, "adaptive", False):                 # weight / count changed in training
+        ck["layout"] = field.layout_state()
+    if getattr(field, "alpha_logit", None) is not None:   # per-disk opacity (cfg.alpha)
+        ck["alpha_logit"] = field.alpha_logit.detach().cpu()
     return ck
 
 
@@ -101,6 +112,18 @@ def load_field(
             raise RuntimeError(msg)
         print(f"[load] WARNING: {msg}", flush=True)
 
+    # ---- explicit disk layout (a `kanshader simplify` checkpoint): rebuild the field first ----
+    layout = ck.get("layout")
+    if layout is not None:
+        la = layout.get("log_amp")
+        field.set_layout(layout["disk2face"].cpu().numpy(), layout["bary"].cpu().numpy(),
+                         float(layout["s_lo"]), float(layout["s_hi"]),
+                         None if la is None else la.cpu().numpy())
+        field.to(dev)
+        field.attach_params()
+        env.face_of_disk = field.face_of_disk
+        print(f"[load] explicit layout: {field.N:,} disks", flush=True)
+
     with torch.no_grad():
         # ---- shader (KAN blocks, heads, env_mlp, env_table) ----
         if "shader" in ck:
@@ -119,11 +142,21 @@ def load_field(
                 print(msg, flush=True)
         elif strict:
             raise KeyError("checkpoint has no 'shader' entry")
+        rs = _raw(shader)
+        hw = ck.get("shader", {}).get("head_res.weight")
+        if getattr(rs, "res_start", -1) >= 0 and hw is not None and float(hw.abs().sum()) > 0:
+            rs.res_on = True                               # trained past env.residual_start
+            print("[load] residual light branch ON", flush=True)
 
+        # ---- per-disk opacity ----
+        if "alpha_logit" in ck and getattr(field, "alpha_logit", None) is not None:
+            field.alpha_logit.copy_(ck["alpha_logit"].to(dev))
         # ---- per-disk field params ----
-        sd = {k: ck[k].to(dev) for k in _FIELD_KEYS if k in ck}
+        keys = ("diffuse_logit", "refl_logit") if getattr(field, "is_texture", False) \
+            else _FIELD_KEYS
+        sd = {k: ck[k].to(dev) for k in keys if k in ck}
         if strict:
-            missing = [k for k in _FIELD_KEYS if k not in sd]
+            missing = [k for k in keys if k not in sd]
             if missing:
                 raise KeyError(f"checkpoint is missing field params {missing}")
         field.load_state_dict(sd, strict=strict)

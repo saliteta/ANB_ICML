@@ -40,6 +40,10 @@ class Fragments:
     pc: torch.Tensor
     n: torch.Tensor
     view: torch.Tensor
+    # Filled only for a UV-texture field (render/composite.py): the texture-sampled appearance.
+    diff: torch.Tensor | None = None      # [Ncov,3] diffuse in (0,1)
+    refl: torch.Tensor | None = None      # [Ncov,1] material-gate LOGIT
+    alpha: torch.Tensor | None = None     # [Ncov,1] opacity LOGIT (learned opacity only)
 
 
 class RasterContext:
@@ -66,12 +70,12 @@ class RasterContext:
         ones = torch.ones(verts.shape[0], 1, device=self.dev, dtype=verts.dtype)
         return (torch.cat([verts, ones], 1) @ w2c.T) @ self.P_t.T        # [V,4]
 
-    def rasterize(self, clip: torch.Tensor, tri: torch.Tensor, Hh: int, Ww: int) -> torch.Tensor:
-        """[1,Hh,Ww,4] = (u, v, z/w, triangle_id+1). `tri` must be int32 [F,3]."""
-        # Instanced mode with minibatch 1; the second output (image-space barycentric
-        # derivatives) is discarded and grad_db is left at its default.
-        rast, _ = dr.rasterize(self.ctx, clip[None], tri, resolution=[Hh, Ww])
-        return rast
+    def rasterize(self, clip: torch.Tensor, tri: torch.Tensor, Hh: int, Ww: int,
+                  with_db: bool = False):
+        """[1,Hh,Ww,4] = (u, v, z/w, triangle_id+1). `tri` must be int32 [F,3].
+        `with_db=True` also returns the image-space barycentric derivatives (mipmapped textures)."""
+        rast, db = dr.rasterize(self.ctx, clip[None], tri, resolution=[Hh, Ww])
+        return (rast, db) if with_db else rast
 
     def fragments(
         self,

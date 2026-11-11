@@ -16,6 +16,7 @@ key names (diffuse_logit / refl_logit / bary_logit / theta / log_scale).
 from __future__ import annotations
 
 import math
+import os
 
 import imageio.v2 as imageio
 import numpy as np
@@ -42,6 +43,34 @@ from kanshader.constants import (
 from kanshader.geometry.mesh import Mesh, vertex_normals_for_raster
 
 _CKPT_KEYS = ("diffuse_logit", "refl_logit", "bary_logit", "theta", "log_scale")
+# Normal-aware PoU for SIMPLIFIED layouts (opt-in, render-time only). Merged disks are sparse and
+# large, and the kernel only measures IN-PLANE distance, so the per-face Euclidean kNN starts
+# picking disks from the other side of thin walls (cup rim, saucer edge) at full weight. With
+# this on, candidates whose host-face normal points away from the query face are ranked last,
+# and the PoU weight is scaled by max(n_frag . n_disk, 1e-4). The dense trained field is never
+# affected (the switch only acts inside set_layout).
+NORMAL_AWARE_ENV_VAR = "KANSHADER_NORMAL_AWARE"
+NORMAL_AWARE_POOL = 4            # kNN pool = POOL * kmax before the normal re-ranking
+
+
+def _field_cache_path(tag: str, *arrays, extra=()) -> str | None:
+    """Content-keyed cache file under $KANSHADER_FIELD_CACHE (None when unset). Used only for
+    deterministic, expensive CPU results (kNN tables, soft region weights)."""
+    root = os.environ.get("KANSHADER_FIELD_CACHE")
+    if not root:
+        return None
+    import hashlib
+    h = hashlib.sha1()
+    for a in arrays:
+        if isinstance(a, np.ndarray):
+            h.update(str(a.shape).encode()); h.update(str(a.dtype).encode())
+            h.update(np.ascontiguousarray(a).tobytes())
+        else:
+            h.update(repr(a).encode())
+    for e in extra:
+        h.update(repr(e).encode())
+    os.makedirs(root, exist_ok=True)
+    return os.path.join(root, f"{tag}_{h.hexdigest()[:20]}.npy")
 
 
 class DiskField:
@@ -108,6 +137,22 @@ class DiskField:
         self.log_scale: torch.nn.Parameter | None = None
         self.s_lo: float | None = None
         self.s_hi: float | None = None
+        # Per-disk kernel amplitude (a * exp(-q)); None == 1 everywhere. Only a simplified
+        # layout carries one (mass-conserving merge); it is a fixed buffer, never trained.
+        self.amp: torch.Tensor | None = None
+        self._log_amp: np.ndarray | None = None
+        self.dnorm: torch.Tensor | None = None       # [N,3] host-face normal (normal-aware only)
+        self.normal_aware = False
+        # Adaptive density (geometry/adapt.py). `train_weight` makes the per-disk kernel
+        # amplitude a trainable Parameter `log_amp` [N] (a = exp(log_amp)); `adaptive` marks a
+        # field whose layout (disk count / host faces) can change, so checkpoints carry it.
+        self.train_weight = False
+        self.lr_weight = 0.0
+        self.train_alpha = False          # per-disk opacity (cfg.alpha)
+        self.alpha_init = 4.0
+        self.alpha_logit: torch.nn.Parameter | None = None
+        self.log_amp: torch.nn.Parameter | None = None
+        self.adaptive = False
 
         # Build order is load-bearing (see module docstring).
         self._build_face_frames(mesh)
@@ -234,6 +279,11 @@ class DiskField:
         self.spacing = math.sqrt(self.area.sum() / self.N)
         self.scale = self.spacing * SIGMA_MULT
         self.sig2 = 2 * self.scale * self.scale
+        cache = _field_cache_path("cand", self.means, self.face_centroid, self.kmax)
+        if cache and os.path.exists(cache):          # deterministic result, keyed by the inputs
+            self.cand_idx = np.load(cache)
+            print(f"[field-cache] hit {cache}", flush=True)
+            return
         tree = cKDTree(self.means)
         # Per-FACE (centroid) query -- this is what makes the gather cheap and why tessellation
         # is mandatory. workers=1 is the scipy default the reported runs ran with; -1 is
@@ -241,6 +291,56 @@ class DiskField:
         idx = tree.query(self.face_centroid, k=self.kmax, workers=CAND_KDTREE_WORKERS)[1]
         self.cand_idx = np.ascontiguousarray(np.atleast_2d(idx).astype(np.int64))
         if self.kmax == 1:  # query() drops the trailing axis at k=1
+            self.cand_idx = self.cand_idx.reshape(len(self.face_centroid), 1)
+        if cache:
+            np.save(cache, self.cand_idx)
+
+    def set_layout(self, disk2face: np.ndarray, bary: np.ndarray,
+                   s_lo: float, s_hi: float, log_amp: np.ndarray | None = None) -> None:
+        """Replace the sampled disks with an explicit layout (a simplified / merged field).
+
+        `disk2face` [N'] host subdivided faces and `bary` [N',3] barycentric centres. The
+        sampling-derived width (spacing / scale / sig2) is KEPT from the original N: sig2 only
+        feeds the iso anchor branch, and the anisotropic radii come from the checkpoint. The
+        radius clamp bounds come from the layout, because merged disks outgrow the original
+        [0.25, 4] x sigma box. Call `to(device)` afterwards, then load the per-disk params.
+        """
+        disk2face = np.asarray(disk2face, np.int64)
+        bary = np.asarray(bary, np.float64)
+        if len(disk2face) < self.kmax:
+            raise ValueError(f"layout has {len(disk2face)} disks < kmax ({self.kmax})")
+        self.N = int(len(disk2face))
+        self.disk2face = disk2face
+        self.w0, self.w1, self.w2 = bary[:, 0], bary[:, 1], bary[:, 2]
+        fi = disk2face
+        self.means = (self.w0[:, None] * self.v0[fi] + self.w1[:, None] * self.v1[fi]
+                      + self.w2[:, None] * self.v2[fi]).astype(np.float32)
+        self._gather_disk_frames()
+        self.normal_aware = bool(os.environ.get(NORMAL_AWARE_ENV_VAR))
+        self._build_candidates()
+        self.color = np.full((self.N, 3), 0.5)             # placeholder; the checkpoint overwrites
+        self._layout_bounds = (float(s_lo), float(s_hi))
+        self._log_amp = None if log_amp is None else np.asarray(log_amp, np.float32).reshape(-1)
+
+    def _build_candidates(self, workers: int = CAND_KDTREE_WORKERS) -> None:
+        """Per-face kNN candidate table over the CURRENT `self.means` (optionally normal-aware)."""
+        tree = cKDTree(self.means)
+        if self.normal_aware:
+            pool = min(self.N, NORMAL_AWARE_POOL * self.kmax)
+            dist, idx = tree.query(self.face_centroid, k=pool, workers=workers)
+            idx = np.atleast_2d(idx).reshape(len(self.face_centroid), pool)
+            dot = np.einsum("fd,fkd->fk", self.face_normal,
+                            self.face_normal[self.disk2face[idx]])
+            # facing-away candidates go last; within each group keep the kNN distance order
+            order = np.argsort((dot <= 0).astype(np.int8), axis=1, kind="stable")
+            idx = np.take_along_axis(idx, order, 1)[:, : self.kmax]
+            n_bad = float((np.take_along_axis(dot, order, 1)[:, : self.kmax] <= 0).mean())
+            print(f"[field] normal-aware candidates: pool {pool}, {n_bad:.2%} of kept slots "
+                  f"still face away", flush=True)
+        else:
+            idx = tree.query(self.face_centroid, k=self.kmax, workers=workers)[1]
+        self.cand_idx = np.ascontiguousarray(np.atleast_2d(idx).astype(np.int64))
+        if self.kmax == 1:
             self.cand_idx = self.cand_idx.reshape(len(self.face_centroid), 1)
 
     # ------------------------------------------------------------------ GPU upload
@@ -266,6 +366,11 @@ class DiskField:
         bb_lo, bb_hi = verts.min(0), verts.max(0)
         self.p_center = torch.tensor((bb_lo + bb_hi) / 2, dtype=torch.float32, device=device)
         self.p_scale = float(np.max(bb_hi - bb_lo) / 2 + P_SCALE_EPS)
+        # A trainable log_amp (train_weight) supersedes the fixed buffer; see attach_params.
+        self.amp = (None if (self._log_amp is None or self.train_weight)
+                    else torch.tensor(np.exp(self._log_amp), dtype=torch.float32, device=device))
+        self.dnorm = (torch.tensor(self.face_normal[self.disk2face], dtype=torch.float32,
+                                   device=device) if self.normal_aware else None)
         return self
 
     # ------------------------------------------------------------------ parameters
@@ -297,9 +402,20 @@ class DiskField:
         self.log_scale = torch.nn.Parameter(
             torch.full((self.N, 2), math.log(sigma), device=dev)
         )  # both axes at the isotropic radius -> aniso branch == iso branch at step 0
-        # Bounds are re-derived from sigma at load time, so they depend on n_disks + the mesh.
+        # Bounds are re-derived from sigma at load time, so they depend on n_disks + the mesh --
+        # unless an explicit (merged) layout carries its own.
         self.s_lo = math.log(SCALE_LO_MULT * sigma)
         self.s_hi = math.log(SCALE_HI_MULT * sigma)
+        if getattr(self, "_layout_bounds", None) is not None:
+            self.s_lo, self.s_hi = self._layout_bounds
+        if self.train_alpha:
+            self.alpha_logit = torch.nn.Parameter(
+                torch.full((self.N, 1), float(self.alpha_init), device=dev))
+        if self.train_weight:
+            # a = exp(log_amp) = 1 everywhere at init -> step 0 is exactly the unweighted PoU.
+            la0 = (np.zeros(self.N, np.float32) if self._log_amp is None
+                   else self._log_amp.astype(np.float32))
+            self.log_amp = torch.nn.Parameter(torch.tensor(la0, device=dev))
 
     def param_groups(
         self, optim: OptimConfig, shader_params: list[torch.nn.Parameter]
@@ -319,7 +435,55 @@ class DiskField:
             groups.append(
                 {"params": params, "lr": float(getattr(optim, lr_name)), "weight_decay": WEIGHT_DECAY}
             )
+        if self.alpha_logit is not None:                   # appended after the frozen six
+            groups.append({"params": [self.alpha_logit],
+                           "lr": float(optim.lr_diffuse), "weight_decay": WEIGHT_DECAY})
+        if self.log_amp is not None:                       # appended LAST: the frozen six keep
+            groups.append({"params": [self.log_amp],        # their positions
+                           "lr": float(self.lr_weight), "weight_decay": WEIGHT_DECAY})
         return groups
+
+    # ------------------------------------------------------------------ adaptive layout
+
+    def rebuild(self, disk2face: np.ndarray, bary: np.ndarray,
+                params: dict[str, torch.Tensor]) -> None:
+        """Swap in a new disk set mid-training (prune / split): CPU layout, kNN candidate
+        table over the given centres, the per-disk GPU buffers and fresh Parameters built from
+        `params` (name -> [N',...] tensor). The caller owns the optimizer surgery."""
+        disk2face = np.asarray(disk2face, np.int64)
+        bary = np.asarray(bary, np.float64)
+        if len(disk2face) < self.kmax:
+            raise ValueError(f"layout has {len(disk2face)} disks < kmax ({self.kmax})")
+        self.N = int(len(disk2face))
+        self.disk2face = disk2face
+        self.w0, self.w1, self.w2 = bary[:, 0], bary[:, 1], bary[:, 2]
+        fi = disk2face
+        self.means = (self.w0[:, None] * self.v0[fi] + self.w1[:, None] * self.v1[fi]
+                      + self.w2[:, None] * self.v2[fi]).astype(np.float32)
+        self._gather_disk_frames()
+        self._build_candidates(workers=-1)                # exact ties are irrelevant mid-training
+        dev = self.device
+        for gpu_attr, cpu_attr, dtype in self._GPU_BUFFERS:
+            setattr(self, gpu_attr, torch.tensor(getattr(self, cpu_attr), dtype=dtype, device=dev))
+        self.disk_vidx = self.tri[self.face_of_disk].long()
+        if self.normal_aware:
+            self.dnorm = torch.tensor(self.face_normal[self.disk2face], dtype=torch.float32,
+                                      device=dev)
+        for k, v in params.items():
+            setattr(self, k, torch.nn.Parameter(v.detach().contiguous()))
+
+    def layout_state(self) -> dict:
+        """The explicit layout an adaptive field's checkpoint carries (read by set_layout).
+        `bary` is the one the kNN table was built from, so eval reproduces the trained
+        candidate sets exactly; the live centres are in bary_logit as usual."""
+        out = {"disk2face": torch.from_numpy(self.disk2face.copy()),
+               "bary": torch.from_numpy(np.stack([self.w0, self.w1, self.w2], 1)),
+               "s_lo": float(self.s_lo), "s_hi": float(self.s_hi)}
+        if self.log_amp is not None:
+            out["log_amp"] = self.log_amp.detach().float().cpu()
+        elif self.amp is not None:
+            out["log_amp"] = torch.log(self.amp).cpu()
+        return out
 
     # ------------------------------------------------------------------ checkpoint
 
@@ -344,6 +508,25 @@ class DiskField:
                 dst.copy_(src.to(dst.device))
 
 
+def attach_face_opacity(field, mesh: Mesh, al, dev: str) -> None:
+    """Fixed per-tessellated-face material opacity (alpha.mode=material)."""
+    op = np.load(al.face_opacity).astype(np.float32)
+    n_orig = int(mesh.face_orig.max()) + 1
+    if len(op) != n_orig:
+        raise SystemExit(f"[alpha] {al.face_opacity}: {len(op)} faces, mesh has {n_orig} originals")
+    field.face_opacity = torch.tensor(op[mesh.face_orig], device=dev)
+    field.fresnel_f0 = float(al.fresnel_f0)
+    field.refract = bool(al.refract)
+    if field.refract:
+        from kanshader.render.raytrace import MeshTracer
+        field.tracer = MeshTracer(torch.tensor(np.ascontiguousarray(mesh.verts, np.float32), device=dev),
+                                  field.tri)
+        field.ior = float(al.ior)
+        field.max_bounces = int(al.max_bounces)
+    print(f"[alpha] material opacity: {int((op < 0.999).sum()):,}/{len(op):,} original faces "
+          f"semi-transparent (min {op.min():.2f}), Fresnel F0 {field.fresnel_f0}", flush=True)
+
+
 def build_field(mesh: Mesh, cfg: Config, dev: str) -> DiskField:
     """DiskField(...).to(dev) then attach_params() -- the only way the field is constructed."""
     field = DiskField(
@@ -351,8 +534,20 @@ def build_field(mesh: Mesh, cfg: Config, dev: str) -> DiskField:
         n_disks=cfg.capacity.n_disks,
         kmax=cfg.capacity.kmax,
         albedo_path=cfg.paths.albedo,
-    ).to(dev)
+    )
+    al = getattr(cfg, "alpha", None)
+    if al is not None and al.enabled and al.mode == "learned":
+        field.train_alpha = True
+        field.alpha_init = float(al.init_logit)
+    ad = getattr(cfg, "adapt", None)
+    if ad is not None:
+        field.train_weight = bool(ad.weight)
+        field.lr_weight = float(ad.lr_weight)
+        field.adaptive = bool(ad.weight or ad.densify or ad.prune)
+    field.to(dev)
     field.attach_params()
+    if al is not None and al.enabled and al.mode == "material":
+        attach_face_opacity(field, mesh, al, dev)
     print(
         f"[field] {field.N:,} disks, kmax={field.kmax}, spacing={field.spacing:.6f}, "
         f"sigma={field.scale:.6f}, sig2={field.sig2:.3e}",

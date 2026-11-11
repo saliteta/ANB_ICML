@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kanshader"
+version = "0.1.0"
+description = "Fixed-mesh KAN deferred specular shader with on-surface 2D Gaussians and adaptive environment maps."
+requires-python = ">=3.10"
+# torch (with its bundled triton) and nvdiffrast are installed separately; see README.md.
+dependencies = [
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "imageio",
+    "tqdm",
+    "plyfile",
+    "omegaconf",
+    "torchmetrics[image]",
+]
+
+[project.optional-dependencies]
+partgraph = ["coacd"]
+viewer = ["viser"]
+
+[project.scripts]
+kanshader = "kanshader.cli:main"
+
+# The repo root IS the `kanshader` package (it imports itself as `kanshader.*`).
+[tool.setuptools]
+package-dir = { "kanshader" = "." }
+packages = [
+    "kanshader",
+    "kanshader.data",
+    "kanshader.geometry",
+    "kanshader.render",
+    "kanshader.render.fused",
+    "kanshader.shading",
+]

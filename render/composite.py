@@ -45,6 +45,8 @@ class MeshRenderer:
         self.rc = rc
         self.white_bg = bool(white_bg)
         self._bg = 1.0 if self.white_bg else 0.0        # per-scene background level, in [0,1]
+        self.layers = 2                                  # depth-peeled layers (learned opacity only)
+        self.last_alpha: torch.Tensor | None = None
 
     @property
     def H(self) -> int:
@@ -72,16 +74,31 @@ class MeshRenderer:
 
         clip = rc.clip(verts, c2w)                        # [V,4] float32; w2c inverted in f64 per call
         Hh, Ww = self.H * ss, self.W * ss
-        rast = rc.rasterize(clip, tri, Hh, Ww)            # [1,Hh,Ww,4]; chan 3 = 1-based triangle id
-
         eye = eye_from_c2w(c2w, dev)                      # [3] camera centre in world space
+        refract = getattr(field, "refract", False)
+        if (getattr(field, "alpha_logit", None) is not None
+                or (getattr(field, "face_opacity", None) is not None and not refract)):
+            return self._render_layers(field, verts, clip, tri, eye, shade_fn, Hh, Ww, ss)
+        is_tex = getattr(field, "is_texture", False)
+        if is_tex:
+            rast, rast_db = rc.rasterize(clip, tri, Hh, Ww, with_db=True)
+        else:
+            rast = rc.rasterize(clip, tri, Hh, Ww)        # [1,Hh,Ww,4]; chan 3 = 1-based triangle id
+
         frag = rc.fragments(rast, verts, field.vn_t, tri, eye)
+        if is_tex and frag is not None:                   # UV-texture field: sample appearance here
+            frag.diff, frag.refl = field.sample(rast, rast_db, frag.cov)
 
         # Background fill happens at the SUPERSAMPLED resolution so AA'd edges mix object colour
         # with the bg before the box filter sees them.
         img = torch.full((Hh, Ww, 3), self._bg, device=dev, dtype=torch.float32)
         if frag is not None:
-            img[frag.cov] = shade_fn(frag)
+            col = shade_fn(frag)
+            if refract:                                   # hybrid glass: traced transmission
+                from kanshader.render.refract import shade_with_refraction
+                col = shade_with_refraction(field, shade_fn, frag, col[:, :3], field.bg_logit,
+                                            field.ior, field.max_bounces)
+            img[frag.cov] = col[:, :3]
             if ANTIALIAS_ALWAYS_ON:                       # analytic silhouette AA, IN ADDITION TO SSAA
                 img = self._antialias(img, rast, clip, tri)
         # Empty coverage (camera missing the mesh): skip antialias and return the constant,
@@ -90,6 +107,43 @@ class MeshRenderer:
         if ss > 1:
             img = box_downsample(img, ss)                 # exact ss x ss mean; Hh,Ww divide evenly
         return img.flip(0).clamp(*OUTPUT_CLAMP)           # clamp is part of the trained forward
+
+    def _render_layers(self, field, verts, clip, tri, eye, shade_fn, Hh, Ww, ss) -> torch.Tensor:
+        """Learned opacity: depth-peel `layers` surfaces and composite front to back,
+        C = sum_l T_l a_l c_l, T_{l+1} = T_l (1 - a_l), image = C + T_L * bg, alpha = 1 - T_L.
+        Layer 0 carries the error-probe capture and the silhouette antialias; the composited
+        alpha (after AA / SSAA / flip) is left in self.last_alpha for the alpha loss."""
+        import nvdiffrast.torch as dr
+        rc, dev = self.rc, verts.device
+        C = torch.zeros((Hh, Ww, 3), device=dev)
+        T = torch.ones((Hh, Ww, 1), device=dev)
+        rast0 = None
+        with dr.DepthPeeler(rc.ctx, clip[None], tri, [Hh, Ww]) as peeler:
+            for layer in range(int(self.layers)):
+                rast, rast_db = peeler.rasterize_next_layer()
+                if layer == 0:
+                    rast0 = rast
+                frag = rc.fragments(rast, verts, field.vn_t, tri, eye)
+                if frag is None:
+                    break
+                if getattr(field, "is_texture", False):
+                    frag.diff, frag.refl = field.sample(rast, rast_db, frag.cov)
+                    frag.alpha = field._last_alpha_logit
+                rgba = shade_fn(frag, layer=layer)
+                Cl = torch.zeros((Hh, Ww, 3), device=dev)
+                Al = torch.zeros((Hh, Ww, 1), device=dev)
+                Cl[frag.cov] = rgba[:, :3]
+                Al[frag.cov] = rgba[:, 3:4]
+                C = C + T * Al * Cl
+                T = T * (1 - Al)
+        out = torch.cat([C + T * self._bg, 1 - T], -1)       # [Hh,Ww,4] rgb + alpha
+        if ANTIALIAS_ALWAYS_ON and rast0 is not None:
+            out = self._antialias(out, rast0, clip, tri)
+        if ss > 1:
+            out = box_downsample(out, ss)
+        out = out.flip(0).clamp(*OUTPUT_CLAMP)
+        self.last_alpha = out[..., 3]
+        return out[..., :3]
 
     def _antialias(
         self, img: torch.Tensor, rast: torch.Tensor, clip: torch.Tensor, tri: torch.Tensor

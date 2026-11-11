@@ -1,0 +1,8 @@
+__pycache__/
+*.egg-info/
+output/
+# data, checkpoints and caches (large; not source)
+ckpts/
+env_maps/
+render_assets/*
+!render_assets/bsdf_256_256.bin

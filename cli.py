@@ -99,6 +99,76 @@ def cmd_partgraph(args) -> int:
     return 0
 
 
+def cmd_simplify(args) -> int:
+    """Manifold NanoGS: merge a trained run's disks and write a new, directly loadable run dir."""
+    model_dir = args.model_dir
+    ckpt = _resolve_ckpt(model_dir, args.ckpt)
+    cfg_path = os.path.join(model_dir, CONFIG_NAME)
+    for p in (ckpt, cfg_path):
+        if not os.path.exists(p):
+            print(f"[simplify] missing {p}", file=sys.stderr)
+            return 2
+    cfg = load_config(cfg_path, args.overrides)
+    if args.gpu is not None:
+        cfg.paths.gpu = args.gpu
+    _select_device(cfg.paths.gpu)
+
+    import math
+    import shutil
+
+    import numpy as np
+    import torch
+
+    from kanshader.constants import REGION_NPY_NAME
+    from kanshader.eval import load_field
+    from kanshader.geometry.simplify import SimplifyParams, simplify_field
+    from kanshader.scene import build_scene
+
+    scene = build_scene(cfg, "cuda")
+    ck = torch.load(ckpt, map_location="cuda")
+    load_field(ck, scene.field, scene.shader, scene.env, "cuda", strict=True,
+               region_npy=os.path.join(os.path.dirname(os.path.abspath(ckpt)), REGION_NPY_NAME))
+    f = scene.field
+    sp = SimplifyParams(ratio=args.ratio, k=args.k, merge_cap=args.merge_cap,
+                        lam_geo=args.lam_geo, lam_app=args.lam_app,
+                        radius_mult=args.radius_mult, keep_mass=not args.no_keep_mass)
+    with torch.no_grad():
+        host, bary, theta, log_scale, dlogit, rlogit, log_amp = simplify_field(
+            f.mesh.verts, f.mesh.faces, f.face_tangent1, f.face_tangent2, float(f.area.sum()),
+            f.disk2face, torch.softmax(f.bary_logit, 1).cpu().numpy(), f.theta.cpu().numpy(),
+            f.log_scale.clamp(f.s_lo, f.s_hi).cpu().numpy(), f.diffuse_logit.cpu().numpy(),
+            f.refl_logit.cpu().numpy(), sp,
+            log_amp=(f.log_amp.detach().clamp(-12, 6).cpu().numpy() if f.log_amp is not None
+                     else None if f.amp is None else torch.log(f.amp).cpu().numpy()))
+
+    out_dir = args.out_dir or f"{os.path.normpath(model_dir)}_simp{args.ratio:g}"
+    os.makedirs(out_dir, exist_ok=True)
+    shutil.copy(cfg_path, os.path.join(out_dir, CONFIG_NAME))
+    reg = os.path.join(model_dir, REGION_NPY_NAME)
+    if os.path.exists(reg):
+        shutil.copy(reg, os.path.join(out_dir, REGION_NPY_NAME))
+    s_hi = max(f.s_hi, float(log_scale.max()) + 1e-3)
+    s_lo = min(f.s_lo, float(log_scale.min()) - 1e-3)
+    out = {k: v for k, v in ck.items() if k not in ("diffuse_logit", "refl_logit", "bary_logit",
+                                                    "theta", "log_scale")}
+    out.update({
+        "diffuse_logit": torch.from_numpy(dlogit),
+        "refl_logit": torch.from_numpy(rlogit),
+        "bary_logit": torch.from_numpy(np.log(bary).astype(np.float32)),
+        "theta": torch.from_numpy(theta),
+        "log_scale": torch.from_numpy(log_scale),
+        "layout": {"disk2face": torch.from_numpy(host), "bary": torch.from_numpy(bary),
+                   "s_lo": s_lo, "s_hi": s_hi, "log_amp": torch.from_numpy(log_amp),
+                   "source": os.path.abspath(ckpt), "ratio": args.ratio},
+    })
+    for name in (CKPT_BEST_NAME, CKPT_FINAL_NAME):
+        torch.save(out, os.path.join(out_dir, name))
+    print(f"[simplify] {f.N:,} -> {len(host):,} disks ({len(host) / f.N:.1%}); radius range "
+          f"{math.exp(log_scale.min()):.5f}..{math.exp(log_scale.max()):.5f} -> {out_dir}",
+          flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="kanshader",
@@ -133,6 +203,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("threshold", nargs="?", type=float, default=None,
                    help="CoACD concavity threshold (default: the frozen 0.10)")
     p.set_defaults(fn=cmd_partgraph)
+
+    m = sub.add_parser("simplify", help="merge a trained run's disks on the surface (manifold NanoGS)")
+    m.add_argument("model_dir", help=f"run directory (with {CONFIG_NAME} + a checkpoint)")
+    m.add_argument("-r", "--ratio", type=float, default=0.5, help="fraction of disks to keep")
+    m.add_argument("--out-dir", default=None, help="default: <model_dir>_simp<ratio>")
+    m.add_argument("--ckpt", default="best", help="'best' | 'final' | a filename | an abs path")
+    m.add_argument("--k", type=int, default=16, help="geodesic neighbours per disk")
+    m.add_argument("--merge-cap", type=float, default=0.5,
+                   help="max merges per pass, as a fraction of the original count")
+    m.add_argument("--lam-geo", type=float, default=1.0, help="2D KL term weight")
+    m.add_argument("--lam-app", type=float, default=1.0, help="appearance (diffuse + gate) weight")
+    m.add_argument("--radius-mult", type=float, default=3.0,
+                   help="geodesic search radius in units of the current disk spacing")
+    m.add_argument("--no-keep-mass", action="store_true",
+                   help="reset merged disks to amplitude 1 (the original, mass-losing merge)")
+    m.add_argument("--gpu", type=int, default=None)
+    m.add_argument("overrides", nargs="*", metavar="KEY=VALUE", help="dotlist config overrides")
+    m.set_defaults(fn=cmd_simplify)
 
     args = ap.parse_args(argv)
     return int(args.fn(args))

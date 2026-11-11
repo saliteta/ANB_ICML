@@ -78,9 +78,14 @@ def build_scene(cfg: Config, dev: str = "cuda") -> Scene:
     # uv is only needed when an albedo texture has to be sampled; a vertex-colour warm-start
     # works on meshes that carry no uv at all, so requiring it unconditionally would reject
     # perfectly usable reconstructed meshes.
-    mesh = prepare_mesh(cfg.paths.mesh, cfg.capacity.n_disks, require_uv=bool(cfg.paths.albedo))
+    mesh = prepare_mesh(cfg.paths.mesh, cfg.capacity.n_disks, require_uv=bool(cfg.paths.albedo),
+                        cache_dir=os.environ.get("KANSHADER_MESH_CACHE") or None)
 
-    field = build_field(mesh, cfg, dev)
+    if cfg.field.kind == "uvtex":
+        from kanshader.geometry.uvtex import build_texture_field
+        field = build_texture_field(mesh, cfg, dev)
+    else:
+        field = build_field(mesh, cfg, dev)
 
     # The part graph is keyed against the ORIGINAL (pre-tessellation) faces, which is what
     # face_orig maps back to -- validating against the tessellated count would always fail.
@@ -89,11 +94,17 @@ def build_scene(cfg: Config, dev: str = "cuda") -> Scene:
 
     shader = DeferredShader(mesh, field, partgraph, cfg.env, dev)
     env = shader.env                                  # RAW env: face_envw is replaced on growth
+    if cfg.alpha.enabled and cfg.alpha.mode == "material" and cfg.alpha.refract:
+        # learnable "seen through the glass" background (display-space logits, init grey)
+        r = int(cfg.alpha.bg_res)
+        shader.bg_logit = torch.nn.Parameter(torch.zeros(1, 3, r, 2 * r, device=dev))
+        field.bg_logit = shader.bg_logit
     shader_c = maybe_compile(shader)
 
     cameras = build_cameras(cfg.paths.scene_dir)
     rc = RasterContext(cameras.P, cameras.H, cameras.W, dev)
     renderer = MeshRenderer(rc, cfg.paths.white_bg)
+    renderer.layers = int(cfg.alpha.layers)
 
     verts_t = torch.tensor(np.ascontiguousarray(mesh.verts, dtype=np.float32), device=dev)
     ops = default_ops()

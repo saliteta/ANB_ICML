@@ -42,11 +42,28 @@ def main() -> None:
                          "instead of axis slabs; small near-flat patches avoid the large area "
                          "distortion xatlas's conformal flattening leaves on smooth closed "
                          "surfaces (e.g. the ball's caps)")
+    ap.add_argument("--weld-pos", action="store_true",
+                    help="weld vertices by POSITION only before charting (meshes exported with "
+                         "split normals / colours are otherwise one chart per face pair)")
+    ap.add_argument("--normalize", action="store_true",
+                    help="scale the mesh to a ~2-unit bbox before charting: xatlas sizes the atlas "
+                         "in world units, so a few-cm asset gets a tiny atlas where the padding "
+                         "eats most of the texture (uv semantics are unchanged)")
     args = ap.parse_args()
 
     verts, faces, _vcol, _uv, _n = load_ply_welded(args.ply, verbose=False)
     verts = np.asarray(verts, np.float64)
     faces = np.asarray(faces, np.int64)
+
+    corner_pos = verts[faces]
+    if args.weld_pos:
+        q = np.round(verts / (np.ptp(verts, 0).max() * 1e-7)).astype(np.int64)
+        _, first, remap = np.unique(q, axis=0, return_index=True, return_inverse=True)
+        verts, faces = verts[first], remap.reshape(-1)[faces]
+        print(f"[uv] position weld: {len(remap):,} -> {len(verts):,} verts")
+
+    if args.normalize:
+        verts = (verts - verts.min(0)) * (2.0 / np.ptp(verts, 0).max())
 
     cen = verts[faces].mean(1)
     if args.clusters > 0:
@@ -78,7 +95,6 @@ def main() -> None:
     for i, c in enumerate(chunks):
         _vm, ff, uv = atlas[i]
         corner_uv[c] = uv[ff.astype(np.int64)]
-    corner_pos = verts[faces]
     np.savez(args.out, corner_uv=corner_uv, corner_pos=corner_pos)
 
     # Coverage: fraction of the unit square the charts occupy (texels that can ever be used).

@@ -86,11 +86,22 @@ def build_scene(cfg: Config, dev: str = "cuda") -> Scene:
         field = build_texture_field(mesh, cfg, dev)
     else:
         field = build_field(mesh, cfg, dev)
+        field.aa_sigma = float(cfg.field.aa_sigma)
+        field.blend = str(cfg.field.blend)
+        field.sh_degree = int(cfg.field.sh_degree)
+        field.sh_rest = None
+        if field.sh_degree > 0:                       # per-disk SH, zero init (== diffuse at step 0)
+            field.sh_rest = torch.nn.Parameter(
+                torch.zeros(field.N, (field.sh_degree + 1) ** 2 - 1, 3, device=dev))
 
     # The part graph is keyed against the ORIGINAL (pre-tessellation) faces, which is what
     # face_orig maps back to -- validating against the tessellated count would always fail.
     n_original_faces = int(mesh.face_orig.max()) + 1
-    partgraph = load_partgraph(cfg.paths.partgraph, n_original_faces)
+    if cfg.env.spec_mode == "diffuse" and not cfg.paths.partgraph:
+        # diffuse-only ablation: the env map is never read; one region keeps it constructible
+        partgraph = {"face_part": np.zeros(n_original_faces, np.int64), "adj": {0: []}, "n_parts": 1}
+    else:
+        partgraph = load_partgraph(cfg.paths.partgraph, n_original_faces)
 
     shader = DeferredShader(mesh, field, partgraph, cfg.env, dev)
     env = shader.env                                  # RAW env: face_envw is replaced on growth

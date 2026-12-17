@@ -19,7 +19,7 @@ JSON {w,h,ms} + w*h*4 uint8 premultiplied RGBA + w*h float32 window depth, rows 
 bl_info = {
     "name": "ANB Viewport",
     "author": "kanshader",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > ANB",
     "description": "Composite ANB-shader baked objects (from a render server) into the viewport",
@@ -95,18 +95,34 @@ def _bake_over(sock, target, arr):
     return rgb, rep["ok"], rep.get("found", True)
 
 
+def _json_over(sock, req):
+    """A JSON-only request (gmm_server.py: paint / undo / reset / stats) -> the JSON reply."""
+    body = json.dumps(req).encode()
+    sock.sendall(struct.pack("<I", len(body)) + body)
+    n = struct.unpack("<I", _recv_exact(sock, 4))[0]
+    return json.loads(_recv_exact(sock, n))
+
+
 def _client_loop(host, port):
     sock = None
     while not _state["stop"]:
         jobs = _state.setdefault("bake_jobs", [])
-        if jobs:                                     # proxy-colour bakes share this connection
+        if jobs:                                     # bakes / paint share this connection
             job = jobs.pop(0)
             try:
                 if sock is None:
                     sock = socket.create_connection((host, port), timeout=5)
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     sock.settimeout(60)
-                job["result"] = _bake_over(sock, job["target"], job["arr"])
+                if "req" in job:                     # paint edit: the model changed -> re-render
+                    rep = _json_over(sock, job["req"])
+                    job["result"] = rep
+                    if "stats" in rep:
+                        _state["paint_stats"] = rep["stats"]
+                    _state["last_key"] = None
+                    _state["new"] = True
+                else:
+                    job["result"] = _bake_over(sock, job["target"], job["arr"])
             except Exception as e:
                 job["error"] = str(e)
                 if sock is not None:
@@ -576,7 +592,152 @@ class ANB_OT_stop(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ----------------------------------------------------------------------------- 2D GMM paint
+# Needs experiments/realtime/gmm_server.py (the 2D-GMM-only server). A stroke is ray-cast onto
+# the Target_* meshes (the proxies: same geometry as the model) and streamed to the server,
+# which ADDS small disks along it; the overlay then re-renders.
+
+def _paint_job(req):
+    if _state["handler"] is None:
+        return False
+    _state.setdefault("bake_jobs", []).append({"req": req, "done": threading.Event()})
+    return True
+
+
+def _paint_trees(scene):
+    """World-space BVH of every Target_* mesh (built from the mesh data: works while hidden)."""
+    from mathutils.bvhtree import BVHTree
+    trees = []
+    for _t, o in _target_meshes(scene):
+        me = o.data
+        M = o.matrix_world
+        verts = [M @ v.co for v in me.vertices]
+        polys = [tuple(p.vertices) for p in me.polygons]
+        if polys:
+            trees.append(BVHTree.FromPolygons(verts, polys))
+    return trees
+
+
+class ANB_OT_paint(bpy.types.Operator):
+    """Paint on the 2D GMM: LMB drag adds small disks along the stroke (only there).
+    Ctrl+Z undoes the last stroke; Esc / RMB leaves paint mode; MMB / wheel still navigate"""
+    bl_idname = "anb.paint"
+    bl_label = "Paint 2D GMM"
+
+    def invoke(self, context, event):
+        if _state["handler"] is None:
+            self.report({"ERROR"}, "Start the ANB viewport first (connected to gmm_server.py)")
+            return {"CANCELLED"}
+        if context.area is None or context.area.type != "VIEW_3D":
+            self.report({"ERROR"}, "Run from a 3D Viewport")
+            return {"CANCELLED"}
+        self.trees = _paint_trees(context.scene)
+        if not self.trees:
+            self.report({"ERROR"}, "No mesh in a Target_* collection to paint on")
+            return {"CANCELLED"}
+        self.area = context.area
+        self.down = False
+        self.begin = True
+        self.pending = []
+        self.sent_at = 0.0
+        context.window_manager.modal_handler_add(self)
+        context.window.cursor_modal_set("PAINT_BRUSH")
+        context.workspace.status_text_set(
+            "ANB paint: LMB drag = stroke | Ctrl+Z = undo stroke | Esc / RMB = exit")
+        return {"RUNNING_MODAL"}
+
+    def _hit(self, event):
+        from bpy_extras import view3d_utils
+        for region in self.area.regions:
+            if region.type != "WINDOW":
+                continue
+            x, y = event.mouse_x - region.x, event.mouse_y - region.y
+            if not (0 <= x < region.width and 0 <= y < region.height):
+                continue
+            rv3d = self.area.spaces.active.region_3d
+            o = view3d_utils.region_2d_to_origin_3d(region, rv3d, (x, y))
+            d = view3d_utils.region_2d_to_vector_3d(region, rv3d, (x, y))
+            best = None
+            for t in self.trees:
+                loc, _n, _i, dist = t.ray_cast(o, d)
+                if loc is not None and (best is None or dist < best[1]):
+                    best = (loc, dist)
+            return None if best is None else best[0]
+        return None
+
+    def _send(self, context, force=False):
+        now = time.time()
+        if not self.pending or (not force and now - self.sent_at < 1 / 30):
+            return
+        p = context.scene.anb_viewport
+        _paint_job({"type": "paint", "points": [list(v) for v in self.pending],
+                    "width": float(p.paint_width), "color": list(p.paint_color),
+                    "begin": self.begin})
+        self.begin = False
+        self.pending = []
+        self.sent_at = now
+
+    def _end(self, context):
+        context.window.cursor_modal_restore()
+        context.workspace.status_text_set(None)
+
+    def modal(self, context, event):
+        if _state["handler"] is None or (event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS"):
+            self._send(context, force=True)
+            self._end(context)
+            return {"FINISHED"}
+        if event.type == "Z" and event.ctrl and event.value == "PRESS":
+            _paint_job({"type": "undo"})
+            return {"RUNNING_MODAL"}
+        if event.type == "LEFTMOUSE":
+            if event.value == "PRESS":
+                loc = self._hit(event)
+                if loc is None:
+                    return {"PASS_THROUGH"}
+                self.down, self.begin, self.pending = True, True, [loc]
+                self._send(context, force=True)
+                return {"RUNNING_MODAL"}
+            if event.value == "RELEASE" and self.down:
+                self.down = False
+                self._send(context, force=True)
+                return {"RUNNING_MODAL"}
+        if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"} and self.down:
+            loc = self._hit(event)
+            if loc is None:                          # left the surface: the stroke restarts
+                self._send(context, force=True)
+                self.begin = True
+            else:
+                self.pending.append(loc)
+                self._send(context)
+            return {"RUNNING_MODAL"}
+        return {"PASS_THROUGH"}
+
+
+class ANB_OT_paint_undo(bpy.types.Operator):
+    """Remove the last painted stroke (its disks and its candidate updates)"""
+    bl_idname = "anb.paint_undo"
+    bl_label = "Undo stroke"
+
+    def execute(self, context):
+        return {"FINISHED"} if _paint_job({"type": "undo"}) else {"CANCELLED"}
+
+
+class ANB_OT_paint_clear(bpy.types.Operator):
+    """Remove all painted disks: back to the trained model"""
+    bl_idname = "anb.paint_clear"
+    bl_label = "Clear paint"
+
+    def execute(self, context):
+        return {"FINISHED"} if _paint_job({"type": "reset"}) else {"CANCELLED"}
+
+
 class ANB_Props(bpy.types.PropertyGroup):
+    paint_color: bpy.props.FloatVectorProperty(
+        name="Colour", subtype="COLOR_GAMMA", size=3, min=0.0, max=1.0, default=(0.85, 0.1, 0.1),
+        description="Brush colour (display colour, as the overlay shows it)")
+    paint_width: bpy.props.FloatProperty(
+        name="Width", default=0.002, min=1e-5, soft_max=0.05, subtype="DISTANCE", precision=4,
+        description="Stroke width on the surface (scene units)")
     host: bpy.props.StringProperty(name="Host", default="localhost")
     port: bpy.props.IntProperty(name="Port", default=5577, min=1, max=65535)
     scale: bpy.props.FloatProperty(name="Resolution", default=0.5, min=0.1, max=1.0,
@@ -654,12 +815,26 @@ class ANB_PT_panel(bpy.types.Panel):
             col.label(text=f"frames {_state.get('n_frames', 0)}  "
                            f"size {fr[0] if fr else 0}x{fr[1] if fr else 0}  "
                            f"object px {_state.get('obj_px', 0)}")
+            box = col.box()
+            box.label(text="2D GMM paint (gmm_server.py)", icon="BRUSH_DATA")
+            box.prop(p, "paint_color")
+            box.prop(p, "paint_width")
+            box.operator("anb.paint", icon="BRUSHES_ALL")
+            row = box.row()
+            row.operator("anb.paint_undo", icon="LOOP_BACK")
+            row.operator("anb.paint_clear", icon="TRASH")
+            st = _state.get("paint_stats")
+            if st:
+                box.label(text=f"trained disks {st['base_disks']:,} ({st['base_mb']:.1f} MB)")
+                box.label(text=f"painted +{st['painted_disks']:,} disks "
+                               f"(+{st['added_kb']:.0f} KB), {st['strokes']} strokes")
         if _state["err"]:
             for k in range(0, min(len(_state["err"]), 180), 60):
                 col.label(text=_state["err"][k:k + 60], icon="ERROR" if k == 0 else "BLANK1")
 
 
-classes = (ANB_Props, ANB_OT_start, ANB_OT_stop, ANB_OT_bake, ANB_PT_panel)
+classes = (ANB_Props, ANB_OT_start, ANB_OT_stop, ANB_OT_bake, ANB_OT_paint, ANB_OT_paint_undo,
+           ANB_OT_paint_clear, ANB_PT_panel)
 
 
 def register():

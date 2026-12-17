@@ -33,7 +33,7 @@ import torch
 
 from kanshader.constants import FLIP_YZ
 
-__all__ = ["load_split", "load_gt"]
+__all__ = ["load_split", "load_gt", "load_mask"]
 
 
 def load_split(
@@ -96,3 +96,11 @@ def load_gt(path: str, dev, white_bg: bool = False) -> torch.Tensor:
         raise ValueError(f"{path}: expected 1, 3 or 4 channels, got "
                          f"{g.shape[-1]}.")
     return torch.tensor(g, device=dev)
+
+
+def load_mask(path: str, dev) -> torch.Tensor:
+    """The GT alpha as a ``[H, W, 1]`` float32 mask (all ones for a 3-channel image)."""
+    g = imageio.imread(path)
+    if g.ndim == 3 and g.shape[-1] == 4:
+        return torch.tensor(g[..., 3:4].astype(np.float32) / 255.0, device=dev)
+    return torch.ones(g.shape[0], g.shape[1], 1, device=dev)

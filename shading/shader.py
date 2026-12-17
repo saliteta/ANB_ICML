@@ -154,6 +154,8 @@ class DeferredShader(nn.Module):
         if self.splitsum:
             from kanshader.shading.splitsum import SplitSumLight
             self.ss = SplitSumLight(int(env_cfg.max_maps), int(env_cfg.ss_res), int(field.N))
+        # spec_mode "diffuse": the colour is the field's diffuse alone (KAN / env never run)
+        self.diffuse_only = env_cfg.spec_mode == "diffuse"
         self.mlp.no_dir = bool(env_cfg.relight)
         self.env.relight = bool(env_cfg.relight)
         # spec_mode "mip_sum": the KAN predicts ONLY 6 level logits (softmax weights); the specular
@@ -278,17 +280,39 @@ def shade_fragments(frag: Fragments, ctx: ShadeContext) -> torch.Tensor:
         diff = frag.diff
     else:
         cand = gather_candidates(field, frag.fid)                   # [Ncov,kmax] int64
-        w, wsum = gather_pou(ctx.ops, frag.pc, cand, ctx.pose, field.sig2, n=frag.n)
+        if frag.foot is not None:                                   # footprint prefilter (aa_sigma)
+            from kanshader.render.gather import gather_pou_aa
+            w, wsum = gather_pou_aa(frag.pc, cand, ctx.pose, frag.foot, frag.n, frag.view,
+                                    float(field.aa_sigma))
+        else:
+            w, wsum = gather_pou(ctx.ops, frag.pc, cand, ctx.pose, field.sig2, n=frag.n)
         if ctx.capture is not None:                                 # adaptive-env error probe hook
             ctx.capture["cand"] = cand
             ctx.capture["wn"] = w / wsum
             ctx.capture["cov"] = frag.cov
         # Diffuse: sigmoid BEFORE the PoU blend (opposite convention to the material gate below).
-        diff = blend_pou(ctx.ops, w, wsum, cand, torch.sigmoid(field.diffuse_logit))   # [Ncov,3]
+        blend = getattr(field, "blend", "pou")
+        if blend != "pou":                                          # draw-order ablation
+            from kanshader.render.gather import composite_ordered
+            diff = composite_ordered(w, cand, torch.sigmoid(field.diffuse_logit), blend,
+                                     ctx.pose, frag.pc, frag.view)
+        else:
+            shr = getattr(field, "sh_rest", None)
+            if shr is None:
+                diff = blend_pou(ctx.ops, w, wsum, cand, torch.sigmoid(field.diffuse_logit))  # [Ncov,3]
+            else:                                                   # field.sh_degree > 0
+                nb = shr.shape[1]
+                feat = torch.cat([torch.sigmoid(field.diffuse_logit), shr.reshape(shr.shape[0], -1)], 1)
+                b = blend_pou(ctx.ops, w, wsum, cand, feat)          # [Ncov,3+3*nb]
+                Y = sh_basis(-frag.view, field.sh_degree)[:, 1:]     # camera->surface dir
+                diff = (b[:, :3] + (b[:, 3:].reshape(-1, nb, 3) * Y[:, :, None]).sum(1)).clamp(0, 1)
     if getattr(ctx.env, "relight", False):
         # Relightable: the blended disk colour is an ALBEDO lit by the env map's Lambertian
         # irradiance at the shading normal (normalized so the training env averages to 1).
         diff = diff * ctx.env.irradiance(frag.n, ctx.env.face_envw[frag.fid])
+
+    if getattr(_raw_shader(ctx.shader), "diffuse_only", False):     # field ablation: diffuse only
+        return _with_alpha(diff, ctx, w, wsum, cand, frag)
 
     if ctx.ss_maps is not None:                                     # TRUE split-sum (no KAN)
         ss = _raw_shader(ctx.shader).ss

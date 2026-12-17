@@ -87,6 +87,7 @@ class TextureField:
         self.train_alpha = False
         self.alpha_init = 4.0
         self.alpha_logit = None
+        self.tex_filter = "linear-mipmap-linear"
 
     # ------------------------------------------------------------------ GPU upload
     def to(self, device: str) -> "TextureField":
@@ -168,8 +169,12 @@ class TextureField:
         if self.alpha_logit is not None:                 # opacity logit, sigmoid AFTER the filter
             chans.append(self.alpha_logit)
         tex = torch.cat(chans, -1)[None]
-        out = dr.texture(tex.contiguous(), uv, uv_da, filter_mode="linear-mipmap-linear",
-                         boundary_mode="clamp", max_mip_level=TEX_MAX_MIP_LEVEL)[0]
+        if self.tex_filter == "linear-mipmap-linear":
+            out = dr.texture(tex.contiguous(), uv, uv_da, filter_mode="linear-mipmap-linear",
+                             boundary_mode="clamp", max_mip_level=TEX_MAX_MIP_LEVEL)[0]
+        else:                                            # no mips: bilinear or closest texel
+            out = dr.texture(tex.contiguous(), uv, filter_mode=self.tex_filter,
+                             boundary_mode="clamp")[0]
         out = out[cov]
         self._last_alpha_logit = out[:, 4:5] if self.alpha_logit is not None else None
         return out[:, :3], out[:, 3:4]
@@ -199,6 +204,7 @@ def build_texture_field(mesh: Mesh, cfg: Config, dev: str) -> TextureField:
     if not cfg.field.uv_atlas:
         raise SystemExit("[uvtex] field.kind=uvtex needs field.uv_atlas (make_uv_atlas.py)")
     f = TextureField(mesh, cfg.field.tex_res, cfg.field.uv_atlas).to(dev)
+    f.tex_filter = str(cfg.field.tex_filter)
     if getattr(cfg, "alpha", None) is not None and cfg.alpha.enabled:
         f.train_alpha = True
         f.alpha_init = float(cfg.alpha.init_logit)

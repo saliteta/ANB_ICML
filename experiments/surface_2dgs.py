@@ -20,6 +20,26 @@ neighbours overlap, the one gsplat sorts first (by CENTRE depth) occludes the ot
 can flip under tiny camera motions, which shows up as flicker. `flicker` measures frame-to-frame
 change over sweeps of tiny camera rotations, for this model and for the order-independent
 PoU disk model on identical poses.
+
+--order fixed  (draw-order ablation; Theorem B4 of the appendix)
+  The depth sort is replaced by ONE view-independent order: a fixed random rank per splat, drawn
+  once at initialisation and stored with the checkpoint. Occlusion between different surfaces is
+  left to the mesh: per view the mesh is rasterised (nvdiffrast) and a splat is kept only if its
+  centre is not behind the visible surface at its pixel (3x3 max of the mesh depth + a tolerance
+  of 2 splat spacings), so every splat that lies ON the visible surface ties in depth with its
+  neighbours, and the tie is resolved by the fixed rank, identically in every view. Splats are
+  composited front-to-back in rank order. Only the sort key changes; gsplat's ray-splat
+  rasterizer, the opacity (= 1), the loss and the schedule are the same as the depth-sorted run.
+--sh-degree 0  gives a diffuse (view-independent) colour per splat.
+
+--alpha hard  (alpha = 1 everywhere on the splat; the setting of Lemma 3 / Theorem B)
+  Every splat is a hard disk: alpha = 1 inside radius 1 sigma, 0 outside, so at each pixel the
+  FIRST splat in the draw order wins outright (no partial blending of overlapping edges).
+  The disk radius is fixed (= sample spacing, not trained), only colour/in-plane rotation train.
+  Visibility is per pixel and identical for both orders: a ray-splat hit is kept only if its
+  depth is within `tol` of the rasterised mesh depth at that pixel. The order among the kept
+  hits is the centre depth (--order depth, as 2DGS) or the fixed rank (--order fixed).
+  Built on gsplat's projection + tile intersection + rasterize_to_indices_in_range_2dgs.
 """
 from __future__ import annotations
 
@@ -250,7 +270,8 @@ def frame_from(normal: torch.Tensor, tangent_hint: torch.Tensor) -> torch.Tensor
 
 # ------------------------------------------------------------------------------ model
 class SurfaceSplats:
-    def __init__(self, n: int, dev: str, eps: float = 0.0, seed: int = 0):
+    def __init__(self, n: int, dev: str, eps: float = 0.0, seed: int = 0, order: str = "depth",
+                 alpha: str = "soft"):
         V, F, VN = mesh_with_normals()
         if SCENE == "ball":                                  # sphere: Fibonacci lattice, snapped
             pts, nrm = snap_to_mesh(fibonacci_sphere(n), V, F, VN)
@@ -286,6 +307,12 @@ class SurfaceSplats:
         self.log_scale = torch.nn.Parameter(torch.full((n, 2), math.log(self.spacing), device=dev))
         self.sh0 = torch.nn.Parameter(torch.zeros(n, 1, 3, device=dev))            # grey 0.5
         self.shN = torch.nn.Parameter(torch.zeros(n, (SH_DEGREE + 1) ** 2 - 1, 3, device=dev))
+        self.order = order
+        self.alpha = alpha                     # soft: gsplat Gaussian alpha; hard: 0/1 disks
+        # fixed draw order: a random permutation, frozen; key = 1 + rank / n (positive fp32)
+        g = torch.Generator(device="cpu").manual_seed(1234)
+        self.rank_key = (1.0 + torch.randperm(n, generator=g).float() / n).to(dev)
+        self._mesh_ctx = None
 
     def scales(self) -> torch.Tensor:
         s = self.log_scale.exp()
@@ -300,12 +327,18 @@ class SurfaceSplats:
     def state(self) -> dict:
         return {"means": self.means.cpu(), "normals": self.normals.cpu(), "quats": self.quats.detach().cpu(),
                 "log_scale": self.log_scale.detach().cpu(), "sh0": self.sh0.detach().cpu(),
-                "shN": self.shN.detach().cpu(), "spacing": self.spacing}
+                "shN": self.shN.detach().cpu(), "spacing": self.spacing, "order": self.order,
+                "sh_degree": SH_DEGREE, "rank_key": self.rank_key.cpu(),
+                "alpha": self.alpha}
 
     def load(self, st: dict) -> None:
         with torch.no_grad():
             for k in ("means", "quats", "log_scale", "sh0", "shN"):          # means: keeps eps
                 getattr(self, k).copy_(st[k].to(self.quats.device))
+            if "rank_key" in st:
+                self.rank_key.copy_(st["rank_key"].to(self.quats.device))
+        self.order = st.get("order", self.order)
+        self.alpha = st.get("alpha", "soft")
 
 
 def cameras(split: str, dev: str):
@@ -338,15 +371,116 @@ def occlusion_edges(depth: torch.Tensor, rel: float = 0.02, grow: int = 4) -> to
     return Fn.max_pool2d(j.float()[None, None], k, 1, grow)[0, 0] > 0.5
 
 
+def mesh_depth(m: SurfaceSplats, vm: torch.Tensor, K: torch.Tensor, W: int, H: int) -> torch.Tensor:
+    """View-space depth z of the visible mesh surface, [H,W] (inf on background). nvdiffrast,
+    OpenCV camera (x right, y down, z forward) as gsplat; row 0 = top."""
+    import nvdiffrast.torch as dr
+    if m._mesh_ctx is None:
+        V, F, _ = mesh_with_normals()
+        m._mesh_ctx = (dr.RasterizeCudaContext(),
+                       torch.tensor(V, dtype=torch.float32, device=m.means.device),
+                       torch.tensor(F, dtype=torch.int32, device=m.means.device))
+    glctx, V, F = m._mesh_ctx
+    pc = V @ vm[:3, :3].T + vm[:3, 3]
+    z = pc[:, 2:3]
+    n_, f_ = 0.01, 100.0
+    x = (K[0, 0] * pc[:, :1] / z + K[0, 2]) / W * 2 - 1
+    y = (K[1, 1] * pc[:, 1:2] / z + K[1, 2]) / H * 2 - 1
+    clip = torch.cat([x * z, y * z, z * (f_ + n_) / (f_ - n_) - 2 * f_ * n_ / (f_ - n_), z], 1)
+    rast, _ = dr.rasterize(glctx, clip[None].contiguous(), F, (H, W))
+    zi, _ = dr.interpolate(z[None].contiguous(), rast, F)
+    return torch.where(rast[0, ..., 3] > 0, zi[0, ..., 0], torch.full_like(zi[0, ..., 0], float("inf")))
+
+
+def _raster_fixed(m: SurfaceSplats, vm: torch.Tensor, K: torch.Tensor, W: int, H: int, bg: torch.Tensor):
+    """gsplat's 2DGS pipeline with the depth sort key replaced by the fixed rank (see top)."""
+    from gsplat.cuda._wrapper import (fully_fused_projection_2dgs, isect_offset_encode,
+                                      isect_tiles, rasterize_to_pixels_2dgs, spherical_harmonics)
+    tile = 16
+    radii, means2d, depths, ray_T, normals = fully_fused_projection_2dgs(
+        m.means, m.quats, m.scales(), vm[None], K[None], W, H, 0.0, 0.01, 1e10, 0.0, False, False)
+    with torch.no_grad():
+        zmesh = mesh_depth(m, vm, K, W, H)
+        zmax = Fn.max_pool2d(torch.where(torch.isinf(zmesh), torch.zeros_like(zmesh), zmesh)[None, None],
+                             3, 1, 1)[0, 0]
+        zmax = torch.where(torch.isinf(zmesh), torch.full_like(zmesh, float("inf")), zmax)
+        px = means2d[0].round().long()
+        inside = (px[:, 0] >= 0) & (px[:, 0] < W) & (px[:, 1] >= 0) & (px[:, 1] < H)
+        zs = zmax[px[:, 1].clamp(0, H - 1), px[:, 0].clamp(0, W - 1)]
+        keep = inside & (depths[0] <= zs + 2.0 * m.spacing)
+        radii = radii * keep[None, :, None].to(radii.dtype)
+        key = m.rank_key[None]                                      # [1,N] view-independent
+    tw, th = math.ceil(W / tile), math.ceil(H / tile)
+    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, key, tile, tw, th, packed=False)
+    offs = isect_offset_encode(isect_ids, 1, tw, th)
+    dirs = m.means[None] - torch.linalg.inv(vm)[None, :3, 3][:, None]
+    cols = spherical_harmonics(SH_DEGREE, dirs, torch.cat([m.sh0, m.shN], 1)[None],
+                               masks=(radii > 0).all(-1))
+    cols = torch.clamp_min(cols + 0.5, 0.0)
+    densify = torch.zeros_like(means2d, requires_grad=True)
+    out = rasterize_to_pixels_2dgs(means2d, ray_T, cols, m.opacities[None], normals, densify,
+                                   W, H, tile, offs, flatten_ids, backgrounds=bg)
+    return out[0]
+
+
+def _raster_hard(m: SurfaceSplats, vm: torch.Tensor, K: torch.Tensor, W: int, H: int, bg: torch.Tensor,
+                 radius: float = 1.0):
+    """Hard 0/1 disks, first-in-order wins, per-pixel mesh visibility (see --alpha hard)."""
+    from gsplat.cuda._wrapper import (fully_fused_projection_2dgs, isect_offset_encode,
+                                      isect_tiles, rasterize_to_indices_in_range_2dgs)
+    tile = 16
+    with torch.no_grad():
+        radii, means2d, depths, ray_T, _ = fully_fused_projection_2dgs(
+            m.means, m.quats, m.scales(), vm[None], K[None], W, H, 0.0, 0.01, 1e10, 0.0, False, False)
+        tw, th = math.ceil(W / tile), math.ceil(H / tile)
+        _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, tile, tw, th, packed=False)
+        offs = isect_offset_encode(isect_ids, 1, tw, th)
+        # opacity 0.01: candidate pairs out to r ~ 1.37 sigma, transmittance never terminates early
+        gid, pid, _ = rasterize_to_indices_in_range_2dgs(
+            0, 1 << 30, torch.ones(1, H, W, device=vm.device), means2d, ray_T,
+            torch.full_like(m.opacities, 0.01)[None], W, H, tile, offs, flatten_ids)
+        gid = gid.long(); pid = pid.long()
+        # exact ray / splat-plane hit in camera space
+        px = (pid % W).float() + 0.5; py = (pid // W).float() + 0.5
+        d = torch.stack([(px - K[0, 2]) / K[0, 0], (py - K[1, 2]) / K[1, 1], torch.ones_like(px)], -1)
+        Rw = quat_to_rotmat(m.quats[gid])                                  # [P,3,3] cols t1,t2,n
+        Rc = vm[:3, :3] @ Rw
+        mc = m.means[gid] @ vm[:3, :3].T + vm[:3, 3]
+        nrm = Rc[:, :, 2]
+        t = (nrm * mc).sum(-1) / (nrm * d).sum(-1)
+        off = t[:, None] * d - mc
+        s = m.log_scale.exp()[gid]
+        u = (off * Rc[:, :, 0]).sum(-1) / s[:, 0]; v = (off * Rc[:, :, 1]).sum(-1) / s[:, 1]
+        zmesh = mesh_depth(m, vm, K, W, H).reshape(-1)[pid]
+        keep = (u * u + v * v < radius * radius) & (t > 0) & (t <= zmesh + m.spacing)
+        gid, pid = gid[keep], pid[keep]
+        key = m.rank_key[gid] if m.order == "fixed" else depths[0, gid]
+        o = key.argsort()
+        o = o[pid[o].argsort(stable=True)]
+        gid, pid = gid[o], pid[o]
+        first = torch.ones_like(pid, dtype=torch.bool)
+        first[1:] = pid[1:] != pid[:-1]
+        gid, pid = gid[first], pid[first]
+    col = (C0 * m.sh0[gid, 0] + 0.5).clamp_min(0.0)                       # diffuse (SH0) colour
+    img = bg.expand(H * W, 3).clone()
+    img = img.index_put((pid,), col)
+    return img.reshape(1, H, W, 3)
+
+
 def render(m: SurfaceSplats, c2w: np.ndarray, K, W, H, ssaa: int = 1):
     from gsplat import rasterization_2dgs
     vm = torch.tensor(np.linalg.inv(c2w), dtype=torch.float32, device=m.means.device)[None]
     Kx = K.clone()
     Kx[:2] *= ssaa
-    rgb, *_ = rasterization_2dgs(
-        m.means, m.quats, m.scales(), m.opacities, torch.cat([m.sh0, m.shN], 1), vm, Kx[None],
-        W * ssaa, H * ssaa, sh_degree=SH_DEGREE,
-        backgrounds=torch.full((1, 3), 1.0 if WHITE else 0.0, device=m.means.device))
+    bg = torch.full((1, 3), 1.0 if WHITE else 0.0, device=m.means.device)
+    if m.alpha == "hard":
+        rgb = _raster_hard(m, vm[0], Kx, W * ssaa, H * ssaa, bg)
+    elif m.order == "fixed":
+        rgb = _raster_fixed(m, vm[0], Kx, W * ssaa, H * ssaa, bg)
+    else:
+        rgb, *_ = rasterization_2dgs(
+            m.means, m.quats, m.scales(), m.opacities, torch.cat([m.sh0, m.shN], 1), vm, Kx[None],
+            W * ssaa, H * ssaa, sh_degree=SH_DEGREE, backgrounds=bg)
     img = rgb[0].clamp(0, 1)
     if ssaa > 1:
         img = Fn.avg_pool2d(img.permute(2, 0, 1)[None], ssaa)[0].permute(1, 2, 0)
@@ -381,7 +515,10 @@ def train(args):
     dev = "cuda"
     torch.manual_seed(0)
     os.makedirs(args.out, exist_ok=True)
-    m = SurfaceSplats(args.n, dev, eps=args.eps)
+    m = SurfaceSplats(args.n, dev, eps=args.eps, order=args.order, alpha=args.alpha)
+    print(f"[2dgs] draw order: {args.order}, alpha {args.alpha}, SH degree {SH_DEGREE}", flush=True)
+    if args.alpha == "hard":
+        assert SH_DEGREE == 0, "--alpha hard renders the diffuse (SH0) colour only"
     print(f"[2dgs] normal-offset eps = {args.eps:g} (N(0,1) * eps along the normal)", flush=True)
     print(f"[2dgs] scene {SCENE}, placement {m.placement}, bg {'white' if WHITE else 'black'}", flush=True)
     print(f"[2dgs] {len(m.means):,} splats, spacing {m.spacing:.6f}, nearest-neighbour dist "
@@ -391,7 +528,8 @@ def train(args):
     gts = [load_gt(p, dev, WHITE) for _, p in train_frames]
     opt = torch.optim.Adam([
         {"params": [m.sh0], "lr": 2.5e-3}, {"params": [m.shN], "lr": 2.5e-3 / 20},
-        {"params": [m.quats], "lr": 1e-3}, {"params": [m.log_scale], "lr": 5e-3}], eps=1e-15)
+        {"params": [m.quats], "lr": 1e-3}]
+        + ([] if args.alpha == "hard" else [{"params": [m.log_scale], "lr": 5e-3}]), eps=1e-15)
     ssim = StructuralSimilarityIndexMeasure(data_range=1.0).to(dev)
     rng = np.random.default_rng(0)
     viewer = _viewer(m, dev, args.steps, args.port) if args.viewer else None
@@ -425,7 +563,8 @@ def train(args):
         R = quat_to_rotmat(m.quats)
         dev_deg = torch.rad2deg(torch.atan2(torch.linalg.cross(R[:, :, 2], m.normals).norm(dim=-1),
                                             (R[:, :, 2] * m.normals).sum(-1)))
-    res = {"steps": args.steps, "minutes": el / 60, "n": args.n,
+    res = {"steps": args.steps, "minutes": el / 60, "n": args.n, "order": args.order, "alpha": args.alpha,
+           "sh_degree": SH_DEGREE,
            "max_normal_dev_deg": float(dev_deg.max()), "opacity_min": float(m.opacities.min())}
     for ss in (1, 2):
         p, s, l = evaluate(m, test_frames, K, W, H, dev, ssaa=ss,
@@ -454,6 +593,7 @@ def flicker(args):
 
     m = SurfaceSplats(args.n, dev)
     m.load(torch.load(os.path.join(args.out, "splats.pt"), map_location=dev))
+    print(f"[flicker] draw order: {m.order}, SH degree {SH_DEGREE}", flush=True)
     renderers = {"2dgs": lambda c: render(m, c, K, W, H)}
 
     if args.pou:
@@ -522,8 +662,8 @@ def view(args):
     v = _viewer(m, dev, 1, args.port)
     try:
         while True:
-            v.tick(0, 0.0, 0.0, 1)
-            time.sleep(0.03)
+            v._render_clients(0, force=False)      # tick() gates on step deltas; render on camera moves
+            time.sleep(0.01)
     except KeyboardInterrupt:
         v.close()
 
@@ -565,9 +705,16 @@ def main():
     f.add_argument("--step-deg", type=float, default=0.05)
     f.add_argument("--nsteps", type=int, default=20)
     f.add_argument("--jump", type=float, default=0.1, help="per-step change counted as a pop")
+    t.add_argument("--order", choices=["depth", "fixed"], default="depth",
+                   help="depth: gsplat's per-view centre-depth sort; fixed: one view-independent rank")
+    t.add_argument("--alpha", choices=["soft", "hard"], default="soft",
+                   help="soft: gsplat Gaussian alpha; hard: 0/1 disks of fixed radius (see top)")
     for p in (t, v, x, f):
         p.add_argument("--scene", default="ball", help="Shiny Blender scene name")
+        p.add_argument("--sh-degree", type=int, default=3, help="0 = diffuse colour per splat")
     a = ap.parse_args()
+    global SH_DEGREE
+    SH_DEGREE = a.sh_degree
     set_scene(a.scene)
     {"train": train, "flicker": flicker, "view": view, "export": export}[a.cmd](a)
 

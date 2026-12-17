@@ -88,6 +88,9 @@ class MeshRenderer:
         frag = rc.fragments(rast, verts, field.vn_t, tri, eye)
         if is_tex and frag is not None:                   # UV-texture field: sample appearance here
             frag.diff, frag.refl = field.sample(rast, rast_db, frag.cov)
+        if frag is not None and getattr(field, "aa_sigma", 0.0) > 0:   # disk footprint prefilter
+            focal_px = rc.P_t[0, 0] * (Ww / 2.0)
+            frag.foot = (eye - frag.pc).norm(dim=-1) / focal_px
 
         # Background fill happens at the SUPERSAMPLED resolution so AA'd edges mix object colour
         # with the bg before the box filter sees them.

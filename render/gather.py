@@ -120,3 +120,71 @@ def blend_pou(
 ) -> torch.Tensor:
     """Normalized PoU average of a per-disk feature: [Ncov, C]."""
     return ops.blend(w, cand, feat) / wsum
+
+
+AA_MIN_COS = 0.2      # footprint elongation cap at grazing angles (1/0.2 = 5x)
+
+
+def gather_pou_aa(
+    pc: torch.Tensor,
+    cand: torch.Tensor,
+    pose: DiskPose,
+    foot: torch.Tensor,
+    n: torch.Tensor,
+    view: torch.Tensor,
+    aa_sigma: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Footprint-prefiltered PoU weights (eager, differentiable): the mipmapping analogue.
+
+    Each candidate disk's tangent covariance diag(s1^2, s2^2) is convolved with the pixel
+    footprint F on the surface, S = diag(s^2) + F, and the weight keeps the disk's mass:
+        w = s1 s2 / sqrt(det S) * exp(-0.5 d^T S^-1 d)
+    F = f^2 (I + (1/c^2 - 1) u u^T): f = aa_sigma * foot (isotropic part), stretched by 1/c,
+    c = |n.v|, along u = the view direction projected into the disk plane. foot -> 0 recovers
+    the original weights exactly.
+    """
+    pp = pc[:, None, :] - pose.cen[cand]                               # [Ncov,K,3]
+    t1 = pose.t1e[cand]; t2 = pose.t2e[cand]
+    dt1 = (pp * t1).sum(-1); dt2 = (pp * t2).sum(-1)
+    s1 = 1.0 / pose.is1[cand]; s2 = 1.0 / pose.is2[cand]
+    f2 = (aa_sigma * foot)[:, None] ** 2                               # [Ncov,1]
+    c = (n * view).sum(-1).abs().clamp(AA_MIN_COS, 1.0)[:, None]       # [Ncov,1]
+    v1 = (view[:, None, :] * t1).sum(-1); v2 = (view[:, None, :] * t2).sum(-1)
+    r = torch.sqrt(v1 * v1 + v2 * v2).clamp_min(1e-6)
+    u1 = v1 / r; u2 = v2 / r
+    e = 1.0 / (c * c) - 1.0
+    S11 = s1 * s1 + f2 * (1 + e * u1 * u1)
+    S22 = s2 * s2 + f2 * (1 + e * u2 * u2)
+    S12 = f2 * e * u1 * u2
+    det = (S11 * S22 - S12 * S12).clamp_min(1e-30)
+    q = 0.5 * (S22 * dt1 * dt1 - 2 * S12 * dt1 * dt2 + S11 * dt2 * dt2) / det
+    w = (s1 * s2) / torch.sqrt(det) * torch.exp(-q)
+    if pose.amp is not None:
+        w = w * pose.amp[cand]
+    if pose.dn is not None:
+        w = w * (n[:, None, :] * pose.dn[cand]).sum(-1).clamp_min(1e-4)
+    wsum = w.sum(1, keepdim=True).clamp(min=WSUM_CLAMP)
+    return w, wsum
+
+
+def composite_ordered(w: torch.Tensor, cand: torch.Tensor, feat: torch.Tensor, mode: str,
+                      pose: DiskPose | None = None, pc: torch.Tensor | None = None,
+                      view: torch.Tensor | None = None) -> torch.Tensor:
+    """Front-to-back alpha composite of the fragment's candidate disks (draw-order ablation).
+
+    alpha_k = min(w_k, 0.999) (opacity 1, as a 3DGS/2DGS rasterizer caps it). Order:
+      fixed  one view-independent pseudo-random rank per disk id (Knuth multiplicative hash)
+      depth  disk-centre depth along the fragment's view ray, nearest first (changes with view)
+    The result is divided by the accumulated alpha (the mesh is opaque, so leftover
+    transmittance must not reveal the background). [Ncov,K] -> [Ncov,C].
+    """
+    if mode == "fixed":
+        key = (cand * 2654435761) % 4294967296
+    else:
+        key = ((pose.cen[cand] - pc[:, None, :]) * (-view[:, None, :])).sum(-1)
+    idx = key.argsort(dim=1)
+    a = w.gather(1, idx).clamp(0.0, 0.999)
+    c = feat[cand.gather(1, idx)]                                   # [Ncov,K,C]
+    T = torch.cumprod(torch.cat([torch.ones_like(a[:, :1]), 1 - a[:, :-1]], 1), 1)
+    wt = T * a                                                      # [Ncov,K]
+    return (wt[..., None] * c).sum(1) / wt.sum(1, keepdim=True).clamp_min(1e-8)

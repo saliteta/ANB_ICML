@@ -44,6 +44,9 @@ class Fragments:
     diff: torch.Tensor | None = None      # [Ncov,3] diffuse in (0,1)
     refl: torch.Tensor | None = None      # [Ncov,1] material-gate LOGIT
     alpha: torch.Tensor | None = None     # [Ncov,1] opacity LOGIT (learned opacity only)
+    # Filled only for a disk field with field.aa_sigma > 0: world-space size of one (supersampled)
+    # pixel at the fragment, depth / focal_px.
+    foot: torch.Tensor | None = None      # [Ncov]
 
 
 class RasterContext:

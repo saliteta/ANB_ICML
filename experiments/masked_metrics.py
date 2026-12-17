@@ -30,8 +30,8 @@ from kanshader.eval import load_field
 from kanshader.scene import build_scene, make_render_fns
 
 
-def run_one(run: str, ssaa: int, ssim, lpips) -> tuple[float, float, float]:
-    cfg = load_config(os.path.join(run, CONFIG_NAME), [])
+def run_one(run: str, ssaa: int, ssim, lpips, overrides=()) -> tuple[float, float, float]:
+    cfg = load_config(os.path.join(run, CONFIG_NAME), list(overrides))
     sc = build_scene(cfg, "cuda")
     ck = torch.load(os.path.join(run, CKPT_BEST_NAME), map_location="cuda", weights_only=False)
     load_field(ck, sc.field, sc.shader, sc.env, "cuda", strict=True,
@@ -61,12 +61,13 @@ def main() -> None:
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--ssaa", type=int, default=2)
     ap.add_argument("--csv", default="")
+    ap.add_argument("--set", nargs="*", default=[], help="config dotlist overrides, e.g. field.tex_filter=nearest")
     args = ap.parse_args()
     ssim = StructuralSimilarityIndexMeasure(data_range=1.0).to("cuda")
     lpips = LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True).to("cuda")
     rows = []
     for r in args.runs:
-        p, s, l = run_one(r, args.ssaa, ssim, lpips)
+        p, s, l = run_one(r, args.ssaa, ssim, lpips, args.set)
         rows.append((os.path.basename(os.path.normpath(r)), args.ssaa, p, s, l))
         print(f"[masked] {rows[-1][0]} ssaa={args.ssaa}: PSNR_obj={p:.2f} SSIM_crop={s:.4f} "
               f"LPIPS_crop={l:.4f}", flush=True)

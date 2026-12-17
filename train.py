@@ -36,7 +36,7 @@ from kanshader.constants import (
     VIEW_SAMPLING_SEED,
     WEIGHT_DECAY,
 )
-from kanshader.data.blender import load_gt
+from kanshader.data.blender import load_gt, load_mask
 from kanshader.eval import DiskErrorProbe, Evaluator, field_state
 from kanshader.scene import Scene, make_render_fns
 
@@ -88,13 +88,32 @@ def build_optimizer(scene: Scene, cfg: Config) -> tuple[torch.optim.Adam, list[f
     tone_ids = {id(p) for p in tone + ss}
     groups = scene.field.param_groups(
         cfg.optim, [p for p in scene.shader.parameters() if id(p) not in tone_ids])
+    if getattr(scene.field, "sh_rest", None) is not None:   # per-disk SH (field.sh_degree)
+        groups.append({"params": [scene.field.sh_rest], "lr": float(cfg.field.sh_lr), "weight_decay": 0.0})
     if tone:                                   # global camera response (mip_sum): own, faster lr
         groups.append({"params": tone, "lr": float(cfg.optim.lr_diffuse), "weight_decay": 0.0})
     if ss:                                     # splitsum light + per-disk ks: nvdiffrec's mat lr
         groups.append({"params": ss, "lr": SPLITSUM_LR, "weight_decay": 0.0})
+    if scene.verts_t.requires_grad:            # trainable mesh vertices (optim.lr_verts)
+        groups.append({"params": [scene.verts_t], "lr": float(cfg.optim.lr_verts), "weight_decay": 0.0})
     opt = torch.optim.Adam(groups, betas=ADAM_BETAS, eps=ADAM_EPS, weight_decay=WEIGHT_DECAY)
     base_lrs = [g["lr"] for g in opt.param_groups]         # zipped POSITIONALLY with the groups
     return opt, base_lrs
+
+
+def _export_mesh(scene: Scene, path: str) -> None:
+    """Final trained vertices + the fixed vertex normals and faces -> binary PLY."""
+    from plyfile import PlyData, PlyElement
+    V = scene.verts_t.detach().cpu().numpy()
+    N = scene.field.vn_t[0].detach().cpu().numpy()
+    F = scene.field.tri.cpu().numpy().astype(np.int32)
+    vd = np.empty(len(V), dtype=[(k, "f4") for k in ("x", "y", "z", "nx", "ny", "nz")])
+    for i, k in enumerate("xyz"):
+        vd[k], vd["n" + k] = V[:, i], N[:, i]
+    fd = np.empty(len(F), dtype=[("vertex_indices", "i4", (3,))])
+    fd["vertex_indices"] = F
+    PlyData([PlyElement.describe(vd, "vertex"), PlyElement.describe(fd, "face")]).write(path)
+    print(f"[mesh] trained mesh -> {path}", flush=True)
 
 
 def run_training(scene: Scene, cfg: Config) -> float:
@@ -125,15 +144,53 @@ def run_training(scene: Scene, cfg: Config) -> float:
         # material gate mostly closed (sigmoid(-2) ~ 0.12) instead of the original 0.98
         with torch.no_grad():
             field.refl_logit.fill_(MIP_SUM_REFL_INIT)
+    lr_verts = float(getattr(cfg.optim, "lr_verts", 0.0))
+    w_nalign = float(getattr(cfg.optim, "normal_align", 0.0))
+    if lr_verts > 0:                                       # mesh refinement: vertices trainable
+        scene.verts_t = torch.nn.Parameter(scene.verts_t.detach().clone())
+    nalign = None
+    if w_nalign > 0:
+        tri_l = field.tri.long()                           # [F,3] rasterized (tessellated) faces
+        vn = field.vn_t[0]                                 # [V,3] fixed authored vertex normals
+        n_ctr = Fn.normalize(vn[tri_l].sum(1), dim=-1)     # interpolated normal at the face centre
+
+        def face_normals(v):
+            a, b, c = v[tri_l[:, 0]], v[tri_l[:, 1]], v[tri_l[:, 2]]
+            return Fn.normalize(torch.cross(b - a, c - a, dim=-1), dim=-1)
+
+        with torch.no_grad():                              # ONE global sign: winding vs normals
+            d0 = (face_normals(scene.verts_t) * n_ctr).sum(-1)
+            nsign = 1.0 if float(d0.sum()) >= 0 else -1.0
+            d0 = d0 * nsign
+            ang = torch.rad2deg(torch.acos(d0.clamp(-1, 1)))
+        print(f"[nalign] weight {w_nalign}, winding sign {nsign:+.0f}, init face/vertex-normal "
+              f"angle median {float(ang.median()):.1f} deg, p90 {float(ang[::max(1, len(ang) // 2**23)].quantile(0.9)):.1f} deg, "
+              f"flipped {float((d0 < 0).float().mean()):.1%}", flush=True)
+
+        def nalign(v):
+            return (1.0 - nsign * (face_normals(v) * n_ctr).sum(-1)).mean()
+    if lr_verts > 0 or nalign is not None:
+        print(f"[mesh] trainable verts: lr {lr_verts} ({'ON' if lr_verts > 0 else 'OFF'})", flush=True)
+        verts0 = scene.verts_t.detach().clone()
     opt, base_lrs = build_optimizer(scene, cfg)
     fns = make_render_fns(scene, cfg)
 
     # Separate SSIM instance from the Evaluator's: this one is inside the loss.
     ssim = StructuralSimilarityIndexMeasure(data_range=METRIC_DATA_RANGE).to(dev)
     evaluator = Evaluator(cfg, dev, fns.render, test_frames, train_frames)
+    loss_mask = bool(getattr(cfg.optim, "loss_mask", False))
     probe = DiskErrorProbe(render_capture_fn=fns.render_capture, capture=fns.capture,
                            load_gt_fn=lambda p: load_gt(p, dev, cfg.paths.white_bg),
-                           train_frames=train_frames, n_disks=field.N, dev=dev)
+                           train_frames=train_frames, n_disks=field.N, dev=dev,
+                           load_mask_fn=(lambda p: load_mask(p, dev)) if loss_mask else None)
+    if loss_mask:                                          # per-pixel SSIM map for the masked loss
+        # STATELESS functional form (same Gaussian 11 / 1.5 window as the metric): the Metric
+        # object with return_full_image=True appends every map to its state -> memory leak.
+        from torchmetrics.functional.image import structural_similarity_index_measure as _ssim_fn
+
+        def ssim_map(a, b):
+            return _ssim_fn(a, b, data_range=METRIC_DATA_RANGE, return_full_image=True,
+                            reduction="none")
 
     ctrl = None
     if getattr(field, "adaptive", False):
@@ -146,6 +203,10 @@ def run_training(scene: Scene, cfg: Config) -> float:
     # GT preload. Unlike the source (which trained against GT over BLACK while evaluating over
     # white), both paths use cfg.paths.white_bg -- inert on every reported run, see README.
     gts = [load_gt(p, dev, cfg.paths.white_bg) for _, p in train_frames]
+    masks = [load_mask(p, dev) for _, p in train_frames] if loss_mask else None
+    if loss_mask:
+        print(f"[train] masked loss: mean mask coverage "
+              f"{float(torch.stack([m.mean() for m in masks]).mean()):.1%}", flush=True)
     gt_alpha = None
     if cfg.alpha.enabled and cfg.alpha.mode == "learned":  # GT coverage/opacity for the alpha loss
         import imageio.v2 as _iio
@@ -190,14 +251,24 @@ def run_training(scene: Scene, cfg: Config) -> float:
         gt = gts[i]
 
         img = fns.render(c2w)
-        l1 = Fn.l1_loss(img, gt)                                              # HWC
-        ss_l = 1 - ssim(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])  # [1,3,H,W]
+        if loss_mask:                                      # loss only inside the GT mask
+            m = masks[i]
+            msum = m.sum().clamp_min(1.0)
+            l1 = ((img - gt).abs() * m).sum() / (3 * msum)
+            _, smap = ssim_map(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])
+            ss_l = 1 - (smap[0].mean(0) * m[..., 0]).sum() / msum
+        else:
+            l1 = Fn.l1_loss(img, gt)                                              # HWC
+            ss_l = 1 - ssim(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])  # [1,3,H,W]
         loss = torch.lerp(l1, ss_l, cfg.optim.ssim_lambda)   # (1-lam)*L1 + lam*(1-SSIM)
         if gt_alpha is not None and gt_alpha[i] is not None and scene.renderer.last_alpha is not None:
             loss = loss + cfg.alpha.loss_weight * Fn.l1_loss(scene.renderer.last_alpha, gt_alpha[i])
 
         if getattr(scene.shader, "splitsum", False):       # nvdiffrec's light white-balance reg
             loss = loss + scene.shader.ss.regularizer(int(env.n))
+        if nalign is not None:
+            l_na = nalign(scene.verts_t)
+            loss = loss + w_nalign * l_na
         # /accum gives the MEAN loss over the window, so the effective LR is independent of it.
         (loss / accum).backward()
 
@@ -234,6 +305,12 @@ def run_training(scene: Scene, cfg: Config) -> float:
         if (step + 1) % max(1, steps // 10) == 0 or step == 0:
             pbar.write(f"step {step+1}/{steps} loss={loss.item():.4f} lr_x{f:.3f} "
                        f"({(step+1)/(time.time()-t0):.1f} it/s)")
+            if nalign is not None or lr_verts > 0:
+                with torch.no_grad():
+                    dv = (scene.verts_t - verts0).norm(dim=1)
+                    na = float(nalign(scene.verts_t)) if nalign is not None else float("nan")
+                pbar.write(f"    [mesh] nalign {na:.4f} | vertex move mean {float(dv.mean()):.2e} "
+                           f"max {float(dv.max()):.2e}")
 
         if (step + 1) % int(cfg.eval.eval_every) == 0 or step == steps - 1:
             # Best-checkpoint selection is DEFINED on this 25-frame strided test subset; it reads
@@ -242,7 +319,7 @@ def run_training(scene: Scene, cfg: Config) -> float:
                                    save=IN_TRAIN_EVAL_SAVE, ssaa=cfg.eval.eval_ssaa)
             if p > best_psnr:                              # strict >: keep the FIRST of any tie
                 best_psnr = p
-                torch.save(field_state(field, scene.shader, env),
+                torch.save(field_state(field, scene.shader, env, verts=scene.verts_t),
                            os.path.join(out_dir, CKPT_BEST_NAME))
                 print(f"    -> new best {p:.2f} dB -> {CKPT_BEST_NAME}", flush=True)
 
@@ -254,8 +331,10 @@ def run_training(scene: Scene, cfg: Config) -> float:
     elapsed = time.time() - t0
     print(f"[train] {steps} steps in {elapsed/60:.1f} min "
           f"({1000*elapsed/max(1, steps):.1f} ms/step)", flush=True)
-    torch.save(field_state(field, scene.shader, env), os.path.join(out_dir, CKPT_FINAL_NAME))
+    torch.save(field_state(field, scene.shader, env, verts=scene.verts_t), os.path.join(out_dir, CKPT_FINAL_NAME))
     env.save_regions(out_dir)                              # also kept for external tooling
+    if scene.verts_t.requires_grad:                        # the refined mesh, for Blender etc.
+        _export_mesh(scene, os.path.join(out_dir, "mesh_trained.ply"))
     print(f"done -> {out_dir}/{CKPT_FINAL_NAME} (best {best_psnr:.2f} dB -> {CKPT_BEST_NAME})",
           flush=True)
     if viewer is not None:

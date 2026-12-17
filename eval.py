@@ -41,7 +41,7 @@ from kanshader.constants import (
     REGION_NPY_NAME,
     RENDERS_DIR,
 )
-from kanshader.data.blender import load_gt
+from kanshader.data.blender import load_gt, load_mask
 
 _FIELD_KEYS = ("diffuse_logit", "refl_logit", "bary_logit", "theta", "log_scale")
 
@@ -56,7 +56,7 @@ def _raw(module: torch.nn.Module) -> torch.nn.Module:
     return getattr(module, "_orig_mod", module)
 
 
-def field_state(field, shader: torch.nn.Module, env) -> dict[str, Any]:
+def field_state(field, shader: torch.nn.Module, env, verts=None) -> dict[str, Any]:
     """Trainable state -> a torch.save-able dict of pure tensors (+ the arch fingerprint str),
     so it round-trips under the torch>=2.6 `weights_only=True` default."""
     fs = field.state_dict()                               # cpu tensors, the 5 per-disk params
@@ -85,6 +85,10 @@ def field_state(field, shader: torch.nn.Module, env) -> dict[str, Any]:
         ck["layout"] = field.layout_state()
     if getattr(field, "alpha_logit", None) is not None:   # per-disk opacity (cfg.alpha)
         ck["alpha_logit"] = field.alpha_logit.detach().cpu()
+    if getattr(field, "sh_rest", None) is not None:       # per-disk SH (field.sh_degree)
+        ck["sh_rest"] = field.sh_rest.detach().cpu()
+    if verts is not None and verts.requires_grad:         # trained vertex positions (optim.lr_verts)
+        ck["verts"] = verts.detach().cpu()
     return ck
 
 
@@ -151,6 +155,11 @@ def load_field(
         # ---- per-disk opacity ----
         if "alpha_logit" in ck and getattr(field, "alpha_logit", None) is not None:
             field.alpha_logit.copy_(ck["alpha_logit"].to(dev))
+        if getattr(field, "sh_rest", None) is not None:
+            if "sh_rest" in ck:
+                field.sh_rest.copy_(ck["sh_rest"].to(dev))
+            elif strict:
+                raise KeyError("field.sh_degree > 0 but the checkpoint has no 'sh_rest'")
         # ---- per-disk field params ----
         keys = ("diffuse_logit", "refl_logit") if getattr(field, "is_texture", False) \
             else _FIELD_KEYS
@@ -209,11 +218,17 @@ class Evaluator:
         rend_dir = os.path.join(out_dir, RENDERS_DIR)
         os.makedirs(rend_dir, exist_ok=True)
 
-        ps, ss, lp = [], [], []
+        masked = bool(getattr(cfg.optim, "loss_mask", False))
+        ps, ss, lp, pm = [], [], [], []
         for j, (c2w, path) in enumerate(sub):
             with torch.no_grad():
                 img = self.render_fn(c2w, ssaa=ssaa)
                 gt = load_gt(path, self.dev, cfg.paths.white_bg)
+                if masked:      # score (render * mask) vs (GT * mask) + PSNR over mask pixels only
+                    m = load_mask(path, self.dev)
+                    img = img * m
+                    mse = ((img - gt) ** 2 * m).sum() / (3 * m.sum().clamp_min(1.0))
+                    pm.append(float(-10 * torch.log10(mse)))
                 a, b = img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]
                 ps.append(self.psnr(a, b).item())
                 ss.append(self.ssim(a, b).item())
@@ -229,12 +244,14 @@ class Evaluator:
         if tag == "evalfull":
             with open(os.path.join(out_dir, PERVIEW_CSV_NAME), "w", newline="") as f:
                 wr = csv.writer(f)
-                wr.writerow(["frame", "psnr", "ssim", "lpips"])
-                for (_c2w, path), p, s, l in zip(sub, ps, ss, lp):
-                    wr.writerow([os.path.basename(path), f"{p:.4f}", f"{s:.4f}", f"{l:.4f}"])
+                wr.writerow(["frame", "psnr", "ssim", "lpips"] + (["psnr_in_mask"] if pm else []))
+                for j, ((_c2w, path), p, s, l) in enumerate(zip(sub, ps, ss, lp)):
+                    wr.writerow([os.path.basename(path), f"{p:.4f}", f"{s:.4f}", f"{l:.4f}"]
+                                + ([f"{pm[j]:.4f}"] if pm else []))
         print(f"  [{tag} @ {step}] PSNR={np.mean(ps):.2f} SSIM={np.mean(ss):.4f} "
-              f"LPIPS={np.mean(lp):.4f}  ({len(sub)} frames, ssaa={ssaa})", flush=True)
-        return float(np.mean(ps))
+              f"LPIPS={np.mean(lp):.4f}" + (f" PSNR_in_mask={np.mean(pm):.2f}" if pm else "")
+              + f"  ({len(sub)} frames, ssaa={ssaa})", flush=True)
+        return float(np.mean(pm if pm else ps))
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +266,9 @@ class DiskErrorProbe:
 
     def __init__(self, *, render_capture_fn: Callable[[np.ndarray], torch.Tensor],
                  capture: dict, load_gt_fn: Callable[[str], torch.Tensor],
-                 train_frames: list, n_disks: int, dev: str) -> None:
+                 train_frames: list, n_disks: int, dev: str,
+                 load_mask_fn: Callable[[str], torch.Tensor] | None = None) -> None:
+        self.load_mask = load_mask_fn                    # optim.loss_mask: error only inside it
         self.render_capture = render_capture_fn
         self.capture = capture
         self.load_gt = load_gt_fn
@@ -275,7 +294,10 @@ class DiskErrorProbe:
                 assert cov.shape == img.shape[:2], (
                     f"coverage {tuple(cov.shape)} != image {tuple(img.shape[:2])}; the capture "
                     f"render must run at ssaa={ERROR_PROBE_SSAA}")
-                ef = (img - gt).abs().sum(-1).flip(0)[cov]   # L1 SUMMED over RGB, per fragment
+                err = (img - gt).abs().sum(-1)
+                if self.load_mask is not None:
+                    err = err * self.load_mask(path)[..., 0]
+                ef = err.flip(0)[cov]                        # L1 SUMMED over RGB, per fragment
                 de.scatter_add_(0, cand.reshape(-1), (wn * ef[:, None]).reshape(-1))
                 dw.scatter_add_(0, cand.reshape(-1), wn.reshape(-1))
                 self.capture.clear()                         # drop the [Ncov,kmax] tensors
@@ -296,6 +318,9 @@ def run_eval(scene, cfg: Config, ckpt_path: str) -> float:
     ck = torch.load(ckpt_path, map_location=dev)
     region_npy = os.path.join(os.path.dirname(os.path.abspath(ckpt_path)), REGION_NPY_NAME)
     load_field(ck, scene.field, scene.shader, scene.env, dev, strict=True, region_npy=region_npy)
+    if "verts" in ck:                                          # trained mesh (optim.lr_verts > 0)
+        scene.verts_t = ck["verts"].to(dev, torch.float32).contiguous()
+        print(f"[eval] trained vertex positions loaded ({len(scene.verts_t):,})", flush=True)
 
     fns = make_render_fns(scene, cfg)
     ev = Evaluator(cfg, dev, fns.render, scene.cameras.test, scene.cameras.train)

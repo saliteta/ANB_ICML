@@ -115,6 +115,9 @@ class EnvConfig:
     # (shading/splitsum.py): per-region learned RGB cubemaps (ss_res^2 per face), GGX-prefiltered
     # mips indexed by roughness + the BRDF FG LUT; per-disk (occlusion, roughness, metallic).
     ss_res: int = 512
+    # spec_mode "diffuse": appearance-field ablation. NO KAN, NO env map, NO reflection: the
+    # rendered colour is the field's diffuse colour alone (disks: PoU blend; uvtex: the mipmapped
+    # texture sample). Only the field's diffuse parameters train. paths.partgraph may be empty.
 
 
 @dataclass
@@ -127,6 +130,17 @@ class OptimConfig:
     accum_views: int = 8
     ssim_lambda: float = 0.2   # loss = lerp(L1, 1 - SSIM, ssim_lambda)
     ssaa: int = 1              # supersampling for the TRAINING forward pass
+    # Masked supervision: the GT alpha is a MASK (e.g. a reconstructed mesh projected into real
+    # photos). L1 / SSIM are averaged over mask pixels only, the env allocator's error probe and
+    # the evals read only mask pixels, and eval reports PSNR over mask pixels (best-ckpt metric).
+    loss_mask: bool = False
+    # Mesh refinement (both 0 = the original frozen mesh). lr_verts > 0 makes the rasterized
+    # vertex positions trainable (own Adam group, same LR schedule; saved as "verts" in the
+    # checkpoint). normal_align adds w * mean_f (1 - <n_face(verts), normalize(sum_v vn_v)>):
+    # each face's geometric normal is pulled toward its centre's interpolated vertex normal
+    # (the vertex normals themselves stay fixed).
+    lr_verts: float = 0.0
+    normal_align: float = 0.0
 
     lr_diffuse: float = 1e-2   # per-disk diffuse logits, and refl_logit (the material gate)
     # Warm boost of the DIFFUSE group only: lr x boost at step 0, cosine-decaying to x1 at
@@ -178,6 +192,29 @@ class FieldConfig:
     kind: str = "disks"       # "disks": 2D Gaussian disks (capacity.*) | "uvtex": UV texture
     tex_res: int = 1000       # uvtex: res x res texels (1000^2 = 1M, the disk count)
     uv_atlas: str = ""        # uvtex: npz from experiments/make_uv_atlas.py
+    # uvtex sampling: "linear-mipmap-linear" (nvdiffrec: trilinear, footprint-prefiltered) |
+    # "linear" (bilinear, no mips) | "nearest" (closest texel, no filtering at all)
+    tex_filter: str = "linear-mipmap-linear"
+    # disks: screen-space footprint prefilter (the Gaussian analogue of mipmapping / EWA, as in
+    # Mip-Splatting's 2D filter). Each disk's tangent covariance is convolved with the pixel
+    # footprint on the surface, sigma = aa_sigma * depth / focal_px (stretched by 1/|n.v| along the
+    # tilt direction), mass-preserving. 0 = off (the original point-sampled PoU).
+    aa_sigma: float = 0.0
+    # disks, diffuse: how the K candidate disks of a fragment combine (draw-order ablation).
+    #   "pou"   normalized Gaussian partition of unity (order-free, the method)
+    #   "fixed" alpha composite, alpha_k = min(G_k, 0.999) (opacity 1), front-to-back in ONE
+    #           view-independent pseudo-random order per disk (ties at equal depth -> fixed rank)
+    #   "depth" the same composite sorted per fragment by disk-centre depth along the view ray
+    #           (the 3DGS/2DGS centre-depth sort, restricted to the fragment's own candidates)
+    # Composites are normalized by their accumulated alpha so leftover transmittance does not
+    # show the background through the (opaque) mesh.
+    blend: str = "pou"
+    # Per-disk view-dependent colour, 3DGS-style: degree-1..sh_degree real-SH coefficients
+    # (zero init) added to the disk's diffuse colour, evaluated at the camera->surface ray
+    # direction. PoU is linear, so the coefficients are PoU-blended with the colour and the SH
+    # is evaluated once per fragment. 0 = off (diffuse only). lr = gsplat's shN lr.
+    sh_degree: int = 0
+    sh_lr: float = 1.25e-4
 
 
 @dataclass
@@ -272,7 +309,7 @@ def validate_config(cfg: Config, *, for_training: bool) -> None:
     those take minutes; discovering a typo'd partgraph path afterwards is pure waste.
     """
     missing = [f"paths.{k}" for k in ("mesh", "scene_dir") if not getattr(cfg.paths, k)]
-    if for_training and not cfg.paths.partgraph:
+    if for_training and not cfg.paths.partgraph and cfg.env.spec_mode != "diffuse":
         # Not optional: the adaptive allocator is always on, so the EnvironmentMap cannot be
         # constructed without a part graph. Generate one with `kanshader partgraph`.
         missing.append("paths.partgraph")
@@ -333,12 +370,24 @@ def validate_config(cfg: Config, *, for_training: bool) -> None:
         raise SystemExit("[config] alpha.mode=material needs alpha.face_opacity")
     if cfg.field.kind not in ("disks", "uvtex"):
         raise SystemExit(f"[config] field.kind must be 'disks' or 'uvtex', got {cfg.field.kind!r}")
+    if cfg.field.blend not in ("pou", "fixed", "depth"):
+        raise SystemExit("[config] field.blend must be pou|fixed|depth")
+    if not 0 <= int(cfg.field.sh_degree) <= 3:
+        raise SystemExit("[config] field.sh_degree must be 0..3")
+    if int(cfg.field.sh_degree) > 0 and cfg.field.blend != "pou":
+        raise SystemExit("[config] field.sh_degree > 0 is implemented for field.blend=pou only")
+    if cfg.field.tex_filter not in ("linear-mipmap-linear", "linear", "nearest"):
+        raise SystemExit("[config] field.tex_filter must be linear-mipmap-linear|linear|nearest")
     if cfg.env.tone not in ("learned", "srgb", "lut"):
         raise SystemExit("[config] env.tone must be learned|srgb|lut")
     if cfg.env.tone == "lut" and not cfg.env.tone_lut:
         raise SystemExit("[config] env.tone=lut needs env.tone_lut")
-    if cfg.env.spec_mode not in ("kan", "mip_sum", "sbeta", "splitsum"):
-        raise SystemExit("[config] env.spec_mode must be kan|mip_sum|sbeta|splitsum")
+    if cfg.env.spec_mode not in ("kan", "mip_sum", "sbeta", "splitsum", "diffuse"):
+        raise SystemExit("[config] env.spec_mode must be kan|mip_sum|sbeta|splitsum|diffuse")
+    if cfg.env.spec_mode == "diffuse" and (cfg.env.max_maps != 1 or cfg.env.init_map
+                                           or cfg.env.relight or cfg.env.mip_levels != 1):
+        raise SystemExit("[config] env.spec_mode=diffuse (no KAN, no env map) needs "
+                         "env.max_maps=1, no init_map / relight, env.mip_levels=1")
     if cfg.env.spec_mode == "splitsum" and (cfg.field.kind != "disks" or cfg.env.init_map
                                             or cfg.env.relight or cfg.env.mip_levels != 1):
         raise SystemExit("[config] env.spec_mode=splitsum needs field.kind=disks, no init_map / "
